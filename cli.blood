@@ -12,6 +12,8 @@ pub enum Action {
     ImportAtuin { replace: bool, path: Option<str> },
     ImportJsonl { path: str },
     Prune { dry_run: bool },
+    Suggest { prefix: str, dir: Option<str>, limit: u64, json: bool },
+    Context { dir: Option<str>, json: bool },
 }
 
 @derive(std.Show, std.Eq)
@@ -27,12 +29,14 @@ pub fn help_text(topic: str) -> str {
         "history" => "usage: hmm history [--json] [--limit N]\n\nLists the stored commands, newest first.\n",
         "import" => "usage: hmm import smcli [PATH]\n       hmm import atuin [--replace] [PATH]\n       hmm import jsonl PATH\n\nAdds commands from another history. --replace removes the existing history first.\n",
         "prune" => "usage: hmm prune [--dry-run]\n\nRemoves stored commands that the current filter refuses. --dry-run only lists them.\n",
-        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
+        "suggest" => "usage: hmm suggest [PREFIX...] [--dir PATH] [--limit N] [--json]\n\nLists commands to run next in the directory. HMM_RANKING_OFF=a,b switches signals off.\n",
+        "context" => "usage: hmm context [--dir PATH] [--json]\n\nShows the repository and projects of the directory.\n",
+        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
     }
 }
 
 priv fn is_topic(name: str) -> bool {
-    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune"
+    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context"
 }
 
 priv fn usage(message: str) -> Action fails { UsageError } {
@@ -86,6 +90,8 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
         },
         "history" => parse_history(rest)?,
         "import" => parse_import(rest)?,
+        "suggest" => parse_suggest(rest)?,
+        "context" => parse_context(rest)?,
         _ => {
             if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--dry-run") {
                 return usage("usage: hmm prune [--dry-run]")?
@@ -114,6 +120,65 @@ priv fn parse_history(rest: Vec<str>) -> Action fails { UsageError } {
         i += 1
     }
     Action.History { json: json, limit: limit }
+}
+
+priv fn parse_suggest(rest: Vec<str>) -> Action fails { UsageError } {
+    let message = "usage: hmm suggest [PREFIX...] [--dir PATH] [--limit N] [--json]"
+    let words: Vec<str> = []
+    let dir: Option<str> = .None
+    let limit: u64 = 10
+    let json = false
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        if options && rest[i] == "--" {
+            options = false
+        } else if options && rest[i] == "--json" {
+            json = true
+        } else if options && rest[i] == "--dir" && i + 1 < rest.len() {
+            i += 1
+            dir = .Some(absolute_dir(rest[i])?)
+        } else if options && (rest[i] == "--limit" || rest[i] == "-n") && i + 1 < rest.len() {
+            i += 1
+            limit = std.num.parse_u64(rest[i]) catch {
+                std.Malformed {} | std.Overflow {} => return usage("--limit requires a positive number")?,
+            }
+            if limit == 0 {
+                return usage("--limit requires a positive number")?
+            }
+        } else if options && rest[i].len() > 1 && rest[i].starts_with("-") {
+            return usage(message)?
+        } else {
+            words.push(rest[i].clone())
+        }
+        i += 1
+    }
+    Action.Suggest { prefix: std.text.join(words, " "), dir: move dir, limit: limit, json: json }
+}
+
+priv fn parse_context(rest: Vec<str>) -> Action fails { UsageError } {
+    let dir: Option<str> = .None
+    let json = false
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == "--json" {
+            json = true
+        } else if rest[i] == "--dir" && i + 1 < rest.len() {
+            i += 1
+            dir = .Some(absolute_dir(rest[i])?)
+        } else {
+            return usage("usage: hmm context [--dir PATH] [--json]")?
+        }
+        i += 1
+    }
+    Action.Context { dir: move dir, json: json }
+}
+
+priv fn absolute_dir(path: str) -> str fails { UsageError } {
+    if !path.starts_with("/") {
+        fail UsageError.Usage { message: "--dir must be an absolute path." }
+    }
+    path.clone()
 }
 
 priv fn parse_import(rest: Vec<str>) -> Action fails { UsageError } {

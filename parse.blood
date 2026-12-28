@@ -1,0 +1,897 @@
+namespace hmm
+
+pub struct CommandFlag {
+    pub name: str
+    pub value: Option<str>
+}
+
+pub struct CommandBreakdown {
+    pub main_command: str
+    pub subcommand: Option<str>
+    pub flags: Vec<CommandFlag>
+    pub targets: Vec<str>
+    pub arguments: Vec<str>
+}
+
+pub struct Placeholders {
+    pub text: str
+    /// Byte offset of the first `@` in `text`.
+    pub cursor: u64
+}
+
+/// One string for each character.
+priv fn chars_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        out.push(text[at..at + width].clone())
+        at += width
+    }
+    out
+}
+
+priv fn join_range(cs: Vec<str>, lo: u64, hi: u64) -> str {
+    let out = ""
+    for i in lo..hi {
+        out.push(cs[i])
+    }
+    out
+}
+
+priv fn suffix(text: str, from: u64) -> str {
+    text[from..text.len()].clone()
+}
+
+priv fn is_space(c: str) -> bool {
+    std.text.is_whitespace(std.text.Char(code_of(c)))
+}
+
+/// Splits at Unicode white space, with no empty words.
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in chars_of(text) {
+        if is_space(c) {
+            if !word.is_empty() {
+                out.push(word.clone())
+                word = ""
+            }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() {
+        out.push(move word)
+    }
+    out
+}
+
+/// Tokenizes without executing or expanding anything. None for compound shell syntax.
+pub fn shell_words(command: str) -> Option<Vec<str>> {
+    let cs = chars_of(command)
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i].clone()
+        if quote == "'" {
+            if c == "'" {
+                quote = ""
+            } else {
+                word.push(c)
+            }
+        } else if c == "\\" {
+            i += 1
+            if i >= cs.len() {
+                return .None
+            }
+            let next = cs[i].clone()
+            if next != "\n" {
+                if quote == "\"" && next != r#"$"# && next != "`" && next != "\"" && next != "\\" {
+                    word.push("\\")
+                }
+                word.push(next)
+            }
+            started = true
+        } else if c == "`" || (c == r#"$"# && i + 1 < cs.len() && (cs[i + 1] == "(" || (quote.is_empty() && (cs[i + 1] == "'" || cs[i + 1] == "\"")))) {
+            return .None
+        } else if !quote.is_empty() {
+            if c == quote {
+                quote = ""
+            } else {
+                word.push(c)
+            }
+        } else if c == "'" || c == "\"" {
+            quote = move c
+            started = true
+        } else if "|&;<>\n(){}".contains(c) {
+            return .None
+        } else if is_space(c) {
+            if started {
+                out.push(word.clone())
+                word = ""
+                started = false
+            }
+        } else if c == "#" && !started {
+            break
+        } else {
+            word.push(c)
+            started = true
+        }
+        i += 1
+    }
+    if !quote.is_empty() {
+        return .None
+    }
+    if started {
+        out.push(move word)
+    }
+    .Some(move out)
+}
+
+priv fn is_assignment_prefix(word: str) -> bool {
+    let parts = word.split("=")
+    parts.len() > 1 && !parts[0].is_empty() && !is_digit(parts[0].byte(0)) && all_name_bytes(parts[0])
+}
+
+/// The last path component (`git` for `/usr/bin/git`).
+priv fn base_name(path: str) -> str {
+    let out = path.clone()
+    for p in path.split("/") {
+        if !p.is_empty() {
+            out = p.clone()
+        }
+    }
+    out
+}
+
+/// A first argument that reads as a verb (`create`, `i`, `run-script`), not a path, package or value.
+priv fn is_subcommand(word: str) -> bool {
+    if word.is_empty() || !is_alpha(word.byte(0)) {
+        return false
+    }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !is_name_byte(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+// shortcut: value options for common tools only; use complete tool schemas for semantic parsing.
+priv fn value_options(key: str) -> str {
+    match key {
+        "git" => "-C -c --git-dir --work-tree",
+        "git commit" => "-m --message -F --file --author",
+        "docker" => "--context",
+        "docker build" => "-f --file -t --tag",
+        "docker run" => "--name -p --publish -v --volume -e --env",
+        "npm" => "--prefix --registry",
+        "cargo" => "--manifest-path --target --features -p --package",
+        "swift" => "-c --configuration --package-path --target --product --filter",
+        "kubectl" => "-n --namespace --context -f --filename -o --output",
+        "ls" => "-I --ignore",
+        "grep" => "-e --regexp -f --file -A -B -C",
+        _ => "",
+    }
+}
+
+priv fn takes_value(tool: str, subcommand: str, flag: str) -> bool {
+    for key in [tool.clone(), "$tool $subcommand"] {
+        for option in value_options(key).split(" ") {
+            if option == flag {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Program, subcommand, flags and targets of one simple command. Leading `NAME=value` words are skipped.
+/// None for an empty line or compound shell syntax.
+pub fn parse_command(command: str) -> Option<CommandBreakdown> {
+    let parts = shell_words(command)?
+    let first: u64 = 0
+    while first < parts.len() && is_assignment_prefix(parts[first]) {
+        first += 1
+    }
+    if first >= parts.len() {
+        return .None
+    }
+    let tool = base_name(parts[first])
+    let subcommand = ""
+    let flags: Vec<CommandFlag> = []
+    let targets: Vec<str> = []
+    let arguments: Vec<str> = []
+    for j in first + 1..parts.len() {
+        arguments.push(parts[j].clone())
+    }
+    let options = true
+    let i: u64 = 0
+    while i < arguments.len() {
+        let word = arguments[i].clone()
+        if options && word == "--" {
+            options = false
+        } else if options && word.starts_with("-") && word != "-" {
+            if (try word.find("=")) is .Ok(at) {
+                flags.push(CommandFlag { name: word[0..at].clone(), value: .Some(suffix(word, at + 1)) })
+            } else {
+                let value: Option<str> = .None
+                if takes_value(tool, subcommand, word) && i + 1 < arguments.len() {
+                    i += 1
+                    value = .Some(arguments[i].clone())
+                }
+                flags.push(CommandFlag { name: move word, value: move value })
+            }
+        } else if options && subcommand.is_empty() && targets.is_empty() && is_subcommand(word) {
+            subcommand = move word
+        } else {
+            targets.push(move word)
+        }
+        i += 1
+    }
+    .Some(CommandBreakdown {
+        main_command: parts[first].clone(),
+        subcommand: if subcommand.is_empty() { .None } else { .Some(move subcommand) },
+        flags: move flags,
+        targets: move targets,
+        arguments: move arguments,
+    })
+}
+
+/// Option names (`--amend`, `-m`) without their values. Lines `parse_command` refuses
+/// (pipes, substitutions) fall back to the words that start with `-`.
+pub fn command_flags(command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if parse_command(command) is .Some(parsed) {
+        for f in parsed.flags {
+            out.push(f.name.clone())
+        }
+        return out
+    }
+    for w in words(command) {
+        if w.starts_with("-") && w != "-" && w != "--" {
+            out.push(w.split("=")[0].clone())
+        }
+    }
+    out
+}
+
+/// The executable's name without its path; for lines `parse_command` refuses, that of the first word.
+pub fn program_of(command: str) -> Option<str> {
+    if parse_command(command) is .Some(parsed) {
+        return .Some(base_name(parsed.main_command))
+    }
+    let parts = words(command)
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(base_name(parts[0]))
+}
+
+priv fn is_own_name(path: str) -> bool {
+    let name = base_name(path)
+    name == "hmm" || name == "smcli"
+}
+
+priv fn trim_quotes(word: str) -> str {
+    let cs = chars_of(word)
+    let lo: u64 = 0
+    let hi = cs.len()
+    while lo < hi && (cs[lo] == "'" || cs[lo] == "\"") {
+        lo += 1
+    }
+    while hi > lo && (cs[hi - 1] == "'" || cs[hi - 1] == "\"") {
+        hi -= 1
+    }
+    join_range(cs, lo, hi)
+}
+
+priv fn is_own_subcommand(word: str) -> bool {
+    match word {
+        "search" | "suggest" | "pick" | "history" | "reindex" | "indexes" | "shell-init" => true,
+        _ => false,
+    }
+}
+
+/// True when a command line runs hmm or smcli (imported history has both), in any segment of a
+/// compound line, through `swift run`, or through a `$VAR` set to its path earlier in the line.
+pub fn is_own_command(command: str) -> bool {
+    let own_vars: Vec<str> = []
+    let segments = command.replace(";", "\n").replace("&", "\n").replace("|", "\n")
+    for segment in segments.split("\n") {
+        let parts: Vec<str> = []
+        for w in words(segment) {
+            parts.push(trim_quotes(w))
+        }
+        let first: u64 = 0
+        while first < parts.len() {
+            let at = parts[first].find("=") catch {
+                std.NotFound {} => break,
+            }
+            let name = parts[first][0..at].clone()
+            if at == 0 || name.contains("/") {
+                break
+            }
+            if is_own_name(suffix(parts[first], at + 1)) {
+                own_vars.push(move name)
+            }
+            first += 1
+        }
+        if first >= parts.len() {
+            continue
+        }
+        let head = parts[first].clone()
+        if head == "swift" && first + 1 < parts.len() && parts[first + 1] == "run" {
+            // `swift run` options may take values (`-c release`), so look among the next few words.
+            for j in first + 2..std.num.min(first + 7, parts.len()) {
+                if is_own_name(parts[j]) && !parts[j].contains("/") {
+                    return true
+                }
+            }
+        } else if head.starts_with("$") {
+            // shortcut: a `$VAR` set in an earlier line is unknown, so it counts by its subcommand alone.
+            let var = suffix(head, 1).replace("{", "").replace("}", "")
+            if own_vars.contains(var) || (first + 1 < parts.len() && is_own_subcommand(parts[first + 1])) {
+                return true
+            }
+        } else if is_own_name(head) {
+            return true
+        }
+    }
+    false
+}
+
+/// Shell-like match with `**`, `*`, `?` and `[abc]` / `[a-z]` / `[!x]` classes; `/` separates both.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let failed: Set<u64> = Set.new()
+    glob_walk(chars_of(pattern), chars_of(text), 0, 0, mut failed)
+}
+
+// The memo of (pattern, text) positions already known to fail keeps this polynomial.
+priv fn glob_walk(p: Vec<str>, t: Vec<str>, i: u64, j: u64, mut failed: Set<u64>) -> bool {
+    let key = i * (t.len() + 1) + j
+    if failed.contains(key) {
+        return false
+    }
+    let ok = glob_step(p, t, i, j, mut failed)
+    if !ok {
+        failed.insert(key)
+    }
+    ok
+}
+
+priv fn glob_step(p: Vec<str>, t: Vec<str>, i: u64, j: u64, mut failed: Set<u64>) -> bool {
+    if i >= p.len() {
+        return j >= t.len()
+    }
+    let pc = p[i].clone()
+    if pc == "*" {
+        let double = i + 1 < p.len() && p[i + 1] == "*"
+        let rest = i + 1
+        if double {
+            rest = i + 2
+            if rest < p.len() && p[rest] == "/" {
+                rest += 1
+            }
+            if rest >= p.len() {
+                return true
+            }
+        }
+        if glob_walk(p, t, rest, j, mut failed) {
+            return true
+        }
+        return j < t.len() && (double || t[j] != "/") && glob_walk(p, t, i, j + 1, mut failed)
+    }
+    if j >= t.len() {
+        return false
+    }
+    if pc == "?" {
+        return t[j] != "/" && glob_walk(p, t, i + 1, j + 1, mut failed)
+    }
+    if pc == "[" {
+        if t[j] == "/" {
+            return false
+        }
+        if glob_class(p, i, t[j]) is .Some(found) {
+            // `found` is the index after `]` on a match, 0 otherwise.
+            return found > 0 && glob_walk(p, t, found, j + 1, mut failed)
+        }
+        return t[j] == "[" && glob_walk(p, t, i + 1, j + 1, mut failed)
+    }
+    t[j] == pc && glob_walk(p, t, i + 1, j + 1, mut failed)
+}
+
+/// None when the class at `open` has no closing `]`.
+priv fn glob_class(p: Vec<str>, open: u64, c: str) -> Option<u64> {
+    let i = open + 1
+    let negated = i < p.len() && (p[i] == "!" || p[i] == "^")
+    if negated {
+        i += 1
+    }
+    let start = i
+    let found = false
+    let code = code_of(c)
+    while i < p.len() {
+        if p[i] == "]" && i > start {
+            return .Some(if found != negated { i + 1 } else { 0 })
+        }
+        if i + 2 < p.len() && p[i + 1] == "-" && p[i + 2] != "]" {
+            if code < 128 && code_of(p[i]) <= code && code <= code_of(p[i + 2]) {
+                found = true
+            }
+            i += 3
+        } else {
+            if c == p[i] {
+                found = true
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn code_of(c: str) -> u32 {
+    for code in c.chars() {
+        return code
+    }
+    0
+}
+
+/// Replaces the path arguments of a command with `@`, so the shell can fill them again.
+/// None when there is no path or the line does not tokenize.
+pub fn path_placeholders(command: str, shell: str, exists: str -> bool) -> Option<Placeholders> {
+    let paths: Vec<str> = []
+    scan_paths(command, shell, exists, mut paths)
+}
+
+/// The path arguments of a command, without the program paths.
+pub fn path_arguments(command: str, shell: str, exists: str -> bool) -> Vec<str> {
+    let paths: Vec<str> = []
+    let _ = scan_paths(command, shell, exists, mut paths)
+    paths
+}
+
+/// First word of the last command segment, ignoring separators inside quoted words.
+pub fn last_command_word(command: str, shell: str) -> Option<str> {
+    let cs = chars_of(command)
+    let first: Option<str> = .None
+    for token in tokenize(cs, shell)? {
+        match token {
+            .Op { lo, hi } => {
+                if is_command_separator(join_range(cs, lo, hi)) {
+                    first = .None
+                }
+            },
+            .Word { text, .. } => {
+                if first.is_none() {
+                    first = .Some(text.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    first
+}
+
+enum Token {
+    Open,
+    Close,
+    Opaque,
+    Op { lo: u64, hi: u64 },
+    Word { lo: u64, hi: u64, text: str },
+}
+
+@derive(Copy)
+struct Frame {
+    command_expected: bool
+    redirection_expected: bool
+}
+
+priv fn scan_paths(command: str, shell: str, exists: str -> bool, mut paths: Vec<str>) -> Option<Placeholders> {
+    let cs = chars_of(command)
+    let command_expected = true
+    let redirection_expected = false
+    let frames: Vec<Frame> = []
+    let out = ""
+    let last: u64 = 0
+    let cursor: Option<u64> = .None
+    for token in tokenize(cs, shell)? {
+        match token {
+            .Open => {
+                frames.push(Frame { command_expected: command_expected, redirection_expected: redirection_expected })
+                command_expected = true
+                redirection_expected = false
+            },
+            .Close => {
+                let frame = frames.pop() catch {
+                    std.NotFound {} => return .None,
+                }
+                command_expected = frame.redirection_expected && frame.command_expected
+                redirection_expected = false
+            },
+            .Opaque => {
+                command_expected = false
+                redirection_expected = false
+            },
+            .Op { lo, hi } => {
+                let op = join_range(cs, lo, hi)
+                if op != "\"" && op != "'" {
+                    command_expected = is_command_separator(op) || op == "(" || op == "`"
+                }
+                redirection_expected = is_redirection(op)
+            },
+            .Word { lo, hi, text } => {
+                let was_command = command_expected
+                let raw = join_range(cs, lo, hi)
+                let replacement = "@"
+                let replace = false
+                if redirection_expected {
+                    replace = true
+                } else if command_expected {
+                    if !is_assignment(text) {
+                        command_expected = false
+                        replace = !is_fixed(text, raw) && text.contains("/")
+                    }
+                } else if flag_value(text) is .Some(at) {
+                    // Replace only the value part of `--flag=value`.
+                    let value = suffix(text, at + 1)
+                    if !value.starts_with("@") && !is_variable(value, raw) && !value.contains("://") && !is_remote(value) && !is_glob(value) && (looks_like_path(value) || exists(value)) {
+                        replacement = "${text[0..at]}=@"
+                        replace = true
+                    }
+                } else if !text.starts_with("-") {
+                    replace = !is_fixed(text, raw) && (looks_like_path(text) || exists(text))
+                }
+                if replace {
+                    if !was_command {
+                        paths.push(if flag_value(text) is .Some(at) { suffix(text, at + 1) } else { text.clone() })
+                    }
+                    out.push(join_range(cs, last, lo))
+                    out.push(replacement)
+                    if cursor.is_none() {
+                        cursor = .Some(out.len() - 1)
+                    }
+                    last = hi
+                }
+                redirection_expected = false
+            },
+        }
+    }
+    let at = cursor?
+    out.push(join_range(cs, last, cs.len()))
+    .Some(Placeholders { text: move out, cursor: at })
+}
+
+/// A word that is never a path to fill again: an option, variable, address or pattern.
+priv fn is_fixed(text: str, raw: str) -> bool {
+    text.starts_with("-") || text.starts_with("@") || is_variable(text, raw) || text.contains("://") || is_remote(text) || is_glob(text)
+}
+
+priv fn is_variable(value: str, raw: str) -> bool {
+    let raw_value = if (try raw.find("=")) is .Ok(at) { suffix(raw, at + 1) } else { raw.clone() }
+    value.starts_with(r#"$"#) && !raw_value.starts_with("\\") && !raw_value.starts_with("'") && !raw_value.starts_with(r#""\$"#)
+}
+
+priv fn is_command_separator(op: str) -> bool {
+    op == "|" || op == "||" || op == "&&" || op == ";" || op == "&"
+}
+
+priv fn is_redirection(op: str) -> bool {
+    op == ">" || op == ">>" || op == "<" || op == "<<" || op == "&>"
+}
+
+priv fn is_assignment(word: str) -> bool {
+    let at = word.find("=") catch {
+        std.NotFound {} => return false,
+    }
+    let name = word[0..at].clone()
+    if name.ends_with("+") {
+        name = name[0..name.len() - 1].clone()
+    }
+    !name.is_empty() && !is_digit(name.byte(0)) && all_name_bytes(name)
+}
+
+/// The byte offset of `=` in a `-name=value` word.
+priv fn flag_value(word: str) -> Option<u64> {
+    if !word.starts_with("-") || word == "-" {
+        return .None
+    }
+    if (try word.find("=")) is .Ok(at) {
+        return .Some(at)
+    }
+    .None
+}
+
+priv fn looks_like_path(text: str) -> bool {
+    text.contains("/") || text.starts_with(".") || text == "~" || has_extension(text)
+}
+
+priv fn has_extension(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let after = parts[parts.len() - 1].clone()
+    if after.is_empty() || after.len() + 1 >= text.len() {
+        return false
+    }
+    let digits = true
+    for c in after.chars() {
+        if c != '-' && c != '_' && !std.text.is_alphanumeric(c) {
+            return false
+        }
+        if c < '0' || c > '9' {
+            digits = false
+        }
+    }
+    !digits
+}
+
+priv fn is_remote(text: str) -> bool {
+    let at = text.find("@") catch {
+        std.NotFound {} => return false,
+    }
+    let after = suffix(text, at + 1)
+    let colon = after.find(":") catch {
+        std.NotFound {} => return false,
+    }
+    !after[0..colon].contains("/")
+}
+
+priv fn is_glob(text: str) -> bool {
+    text.contains("*") || text.contains("?") || text.contains("[")
+}
+
+priv fn at_is(cs: Vec<str>, i: u64, c: str) -> bool {
+    i < cs.len() && cs[i] == c
+}
+
+priv fn tokenize(cs: Vec<str>, shell: str) -> Option<Vec<Token>> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    if !tokenize_context(cs, shell, mut i, "", mut out) {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Reads until `stop` (empty at the top level). False when the line cannot be read.
+priv fn tokenize_context(cs: Vec<str>, shell: str, mut i: u64, stop: str, mut out: Vec<Token>) -> bool {
+    while i < cs.len() {
+        let c = cs[i].clone()
+        if c == stop {
+            break
+        }
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        let opener: u64 = if (c == r#"$"# || c == "<" || c == ">") && at_is(cs, i + 1, "(") { 2 } else if c == "(" || c == "`" { 1 } else { 0 }
+        if opener > 0 {
+            i += opener
+            if !substitution(cs, shell, mut i, if c == "`" { "`" } else { ")" }, mut out) {
+                return false
+            }
+            continue
+        }
+        if c == ")" && stop.is_empty() {
+            return false
+        }
+        if "|&;()><`".contains(c) {
+            let start = i
+            i += 1
+            if (c == "&" || c == "|" || c == ">" || c == "<") && at_is(cs, i, c) {
+                i += 1
+            }
+            out.push(Token.Op { lo: start, hi: i })
+            continue
+        }
+        if c == "\"" {
+            if read_double_quoted(cs, shell, i) is .Some(word) {
+                i = word_end(word)
+                out.push(move word)
+                continue
+            }
+            out.push(Token.Op { lo: i, hi: i + 1 })
+            i += 1
+            if !double_quoted_inner(cs, shell, mut i, mut out) || !at_is(cs, i, "\"") {
+                return false
+            }
+            out.push(Token.Op { lo: i, hi: i + 1 })
+            i += 1
+            continue
+        }
+        let word = if c == "'" { read_single_quoted(cs, i) } else { read_plain(cs, shell, i) }
+        let .Some(token) = word else {
+            return false
+        }
+        let end = word_end(token)
+        if c != "'" && at_is(cs, end, "\"") {
+            out.push(Token.Opaque)
+        } else {
+            out.push(move token)
+        }
+        i = end
+    }
+    true
+}
+
+priv fn word_end(token: Token) -> u64 {
+    match token {
+        .Word { hi, .. } => hi,
+        _ => 0,
+    }
+}
+
+priv fn substitution(cs: Vec<str>, shell: str, mut i: u64, stop: str, mut out: Vec<Token>) -> bool {
+    out.push(Token.Open)
+    if !tokenize_context(cs, shell, mut i, stop, mut out) || !at_is(cs, i, stop) {
+        return false
+    }
+    out.push(Token.Close)
+    i += 1
+    true
+}
+
+priv fn read_plain(cs: Vec<str>, shell: str, start: u64) -> Option<Token> {
+    let text = ""
+    let i = start
+    let quote = ""
+    let escaped = false
+    while i < cs.len() {
+        let c = cs[i].clone()
+        if escaped {
+            if quote != "'" {
+                text.push(c)
+            }
+            escaped = false
+        } else if c == "\\" && quote != "'" {
+            escaped = true
+        } else if !quote.is_empty() {
+            if c == quote {
+                quote = ""
+            } else {
+                text.push(c)
+            }
+        } else if c == "\"" && read_double_quoted(cs, shell, i).is_none() {
+            break
+        } else if c == "'" || c == "\"" {
+            quote = move c
+        } else if is_space(c) || "|&;()><`".contains(c) || (c == r#"$"# && at_is(cs, i + 1, "(")) {
+            break
+        } else {
+            text.push(c)
+        }
+        i += 1
+    }
+    if !quote.is_empty() || escaped {
+        return .None
+    }
+    .Some(Token.Word { lo: start, hi: i, text: move text })
+}
+
+priv fn read_single_quoted(cs: Vec<str>, start: u64) -> Option<Token> {
+    let text = ""
+    for i in start + 1..cs.len() {
+        if cs[i] == "'" {
+            return .Some(Token.Word { lo: start, hi: i + 1, text: move text })
+        }
+        text.push(cs[i])
+    }
+    .None
+}
+
+/// None when the string is unterminated or holds a substitution.
+priv fn read_double_quoted(cs: Vec<str>, shell: str, start: u64) -> Option<Token> {
+    let text = ""
+    let escaped = false
+    for i in start + 1..cs.len() {
+        let c = cs[i].clone()
+        if escaped {
+            text.push(c)
+            escaped = false
+        } else if c == "\\" {
+            escaped = true
+        } else if ((c == r#"$"# || c == "<" || c == ">") && at_is(cs, i + 1, "(")) || c == "`" || (shell == "fish" && c == "(") {
+            return .None
+        } else if c == "\"" {
+            return .Some(Token.Word { lo: start, hi: i + 1, text: move text })
+        } else {
+            text.push(c)
+        }
+    }
+    .None
+}
+
+priv fn double_quoted_inner(cs: Vec<str>, shell: str, mut i: u64, mut out: Vec<Token>) -> bool {
+    while i < cs.len() {
+        let c = cs[i].clone()
+        if c == "\"" {
+            break
+        }
+        let pair = (c == r#"$"# || c == "<" || c == ">") && at_is(cs, i + 1, "(")
+        if pair || c == "`" || (shell == "fish" && c == "(") {
+            i += if pair { 2 } else { 1 }
+            if !substitution(cs, shell, mut i, if c == "`" { "`" } else { ")" }, mut out) {
+                return false
+            }
+            continue
+        }
+        if c == "\\" {
+            if i + 1 >= cs.len() {
+                return false
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
+/// `word` as one argument for `shell` (`zsh`, `bash` or `fish`). A leading `-` gets `./`, so a
+/// file name is not read as an option.
+pub fn quote_word(word: str, shell: str) -> str {
+    let path = if word.starts_with("-") { "./$word" } else { word.clone() }
+    if path.is_empty() {
+        return "''"
+    }
+    let plain = true
+    let has_control = false
+    for c in path.chars() {
+        if c >= 128 || (!is_name_byte(c.to_u8()) && c != '.' && c != '/' && c != '+' && c != ',' && c != ':' && c != '@' && c != '-') {
+            plain = false
+        }
+        if c < 32 || c == 127 {
+            has_control = true
+        }
+    }
+    if plain {
+        return path
+    }
+    let fish = shell == "fish"
+    if !fish && !has_control {
+        let inner = path.replace("'", r"'\''")
+        return "'$inner'"
+    }
+    let out = if fish { "" } else { r#"$'"# }
+    // fish reads control escapes only outside quotes, so each run of other characters is quoted.
+    let fish_run = false
+    for c in chars_of(path) {
+        let code = code_of(c)
+        let control = code < 32 || code == 127
+        let escaped = if c == "\n" {
+            r"\n"
+        } else if c == "\t" {
+            r"\t"
+        } else if c == "\r" {
+            r"\r"
+        } else if control {
+            let digits = "0123456789abcdef"
+            let at = code.to_u64()
+            let high = digits[at / 16..at / 16 + 1].clone()
+            let low = digits[at % 16..at % 16 + 1].clone()
+            "\\x$high$low"
+        } else if c == "\\" {
+            r"\\"
+        } else if c == "'" {
+            r"\'"
+        } else {
+            c.clone()
+        }
+        if fish && fish_run == control {
+            out.push("'")
+            fish_run = !control
+        }
+        out.push(escaped)
+    }
+    if !fish || fish_run {
+        out.push("'")
+    }
+    out
+}

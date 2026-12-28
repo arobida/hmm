@@ -1,0 +1,166 @@
+namespace hmm
+
+priv const NOW: f64 = 1700000000.0
+
+priv fn add(mut db: bsqlite.Database, command: str, directory: str, ago: f64, exit_code: i64, expanded: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = insert_command(mut db, Command {
+        uuid: "$command|$directory|$ago",
+        session: Session { id: "s1", user: "u", host: "h", shell: "zsh" },
+        started_at: NOW - ago,
+        directory: directory.clone(),
+        command: command.clone(),
+        exit_code: exit_code,
+        expanded_command: expanded.clone(),
+    })?
+}
+
+priv fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound => "/" })?
+    std.sys.write_text(path, text)?
+}
+
+priv fn ask(directory: str, prefix: str) -> SuggestRequest {
+    SuggestRequest { user: "u", directory: directory.clone(), prefix: prefix.clone(), now: NOW }
+}
+
+priv fn listed(mut db: bsqlite.Database, r: SuggestRequest) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let out: Vec<str> = []
+    for s in suggest(mut db, r)? {
+        out.push(s.command.clone())
+    }
+    out
+}
+
+test "append and rank suggestions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "git status", "/repo", 100.0, 0, .None)?
+        add(mut db, "git status", "/repo", 50.0, 0, .None)?
+        add(mut db, "git stash", "/other", 10.0, 1, .None)?
+        add(mut db, "grep x y", "/repo", 5.0, 1, .None)?
+        add(mut db, "smcli search x", "/repo", 1.0, 0, .None)?
+        add(mut db, "hmm suggest", "/repo", 1.0, 0, .None)?
+        let found = suggest(mut db, ask("/repo/", "git"))?
+        assert found.len() == 2
+        assert found[0].command == "git status" && found[1].command == "git stash"
+        assert found[0].runs_here == 2 && found[0].runs == 2
+        assert found[0].why == .Some(["used here"])
+        assert found[0].last_run == "2023-11-14T22:12:30Z"
+        assert listed(mut db, SuggestRequest { user: "other", directory: "/repo", now: NOW })?.is_empty()
+    }
+}
+
+test "the session's previous command selects what follows, and picks count" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "git add .", "/r", 60.0, 0, .None)?
+        add(mut db, "git commit", "/r", 59.0, 0, .None)?
+        add(mut db, "ls", "/r", 58.0, 0, .None)?
+        add(mut db, "ls", "/r", 57.0, 0, .None)?
+        add(mut db, "git add .", "/r", 1.0, 0, .None)?
+        let r = ask("/r", "")
+        r.session = .Some("s1")
+        let found = suggest(mut db, r)?
+        assert found[0].command == "git commit"
+        assert found[0].why == .Some(["used here", "often follows git add ."])
+        let _ = r.off.insert("transition")
+        assert listed(mut db, r)?[0] != "git commit"
+        let _ = db.exec("insert into command_selections (query, command, kind, directory, selected_at) values ('git', 'git commit', 'suggest', '/r', 1700000000.0)")?
+        assert listed(mut db, ask("/r", "git"))?[0] == "git commit"
+    }
+}
+
+test "an alias matches by its typed text or expansion, and redefinitions stay apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "gl", "/r", 20.0, 0, .Some("git log"))?
+        add(mut db, "gl", "/r", 10.0, 0, .Some("git ls-files"))?
+        assert suggest(mut db, ask("/r", "gl"))?.len() == 2
+        let found = suggest(mut db, ask("/r", "git log"))?
+        assert found.len() == 1
+        assert suggestions_text(found) == "gl  ↦ git log\n"
+        assert suggestions_json(found).contains("\"expandedCommand\": \"git log\"")
+        let r = ask("/r", "git log")
+        let _ = r.off.insert("alias")
+        assert listed(mut db, r)?.is_empty()
+    }
+}
+
+test "control characters are visible on a terminal" {
+    assert visible("a\x1b[31m\nb\tc\x7f") == "a^[[31m↵ b  c^?"
+}
+
+test "a tool on PATH and a file that exists rank first, and usage still dominates" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        file("/bin/rg", "binary")?
+        file("/bin/shim", "#!/bin/sh\n")?
+        file("/r/notes.md", "")?
+        assert on_path("rg", "/bin") && on_path("rg", ":/none:/bin")
+        assert !on_path("shim", "/bin") && !on_path("rg", ".:/bin") && !on_path("cd", "/bin") && !on_path("/bin/rg", "/bin")
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "rg x", "/r", 10.0, 0, .None)?
+        add(mut db, "ag x", "/r", 10.0, 0, .None)?
+        add(mut db, "cat notes.md", "/r", 10.0, 0, .None)?
+        add(mut db, "cat todo.md", "/r", 10.0, 0, .None)?
+        add(mut db, "mkdir build", "/r", 10.0, 0, .None)?
+        let r = ask("/r", "")
+        r.path = .Some("/bin")
+        let order = listed(mut db, r)?
+        assert order[0] == "rg x" && order[1] == "cat notes.md"
+        assert order.contains("mkdir build") && order.contains("cat todo.md")
+        let _ = r.off.insert("path")
+        let _ = r.off.insert("files")
+        assert listed(mut db, r)?[0] == "ag x"
+        add(mut db, "ag x", "/r", 9.0, 0, .None)?
+        let used = ask("/r", "")
+        used.path = .Some("/bin")
+        assert listed(mut db, used)?[0] == "ag x"
+    }
+}
+
+test "a project of the same kind counts more than other places, less than this one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        file("/w/here/Cargo.toml", "")?
+        file("/w/there/Cargo.toml", "")?
+        file("/w/plain/readme", "")?
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "cargo nextest run", "/w/there", 10.0, 0, .None)?
+        add(mut db, "cargo new-thing", "/w/plain", 10.0, 0, .None)?
+        add(mut db, "cargo gone", "/w/gone", 10.0, 0, .None)?
+        let found = suggest(mut db, ask("/w/here", "cargo n"))?
+        assert found[0].command == "cargo nextest run"
+        assert found[0].why == .Some(["used in a rust project", "Cargo.toml in project"])
+        assert found[1].score < found[0].score
+        add(mut db, "cargo nice", "/w/here", 10.0, 0, .None)?
+        assert listed(mut db, ask("/w/here", "cargo n"))?[0] == "cargo nice"
+        let r = ask("/w/here", "cargo n")
+        let _ = r.off.insert("kind")
+        let flat = suggest(mut db, r)?
+        assert flat[1].score == flat[2].score
+        // Outside any project the tier changes nothing.
+        let outside = ask("/w/plain", "cargo")
+        let _ = outside.off.insert("kind")
+        assert suggestions_json(suggest(mut db, outside)?) == suggestions_json(suggest(mut db, ask("/w/plain", "cargo"))?)
+    }
+}
+
+test "project scripts appear without ever running, and runs below the root count as the project" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        file("/p/package.json", "{\"scripts\":{\"docs\":\"touch NEVER\",\"x; rm\":\"y\"}}")?
+        file("/p/sub/keep", "")?
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        add(mut db, "make deploy", "/p/other", 10.0, 0, .None)?
+        let found = suggest(mut db, ask("/p/sub", ""))?
+        assert found[0].command == "make deploy" && found[0].why == .Some(["used in this project"])
+        assert listed(mut db, ask("/p/sub", "npm"))? == ["npm install", "npm run docs"]
+        let r = ask("/p/sub", "npm")
+        let _ = r.off.insert("script")
+        assert listed(mut db, r)?.is_empty()
+    }
+}

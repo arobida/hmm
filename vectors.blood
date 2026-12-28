@@ -1,0 +1,258 @@
+// Vector cache, exact scans and rank fusion, after `themble/index.blood` and `search_rank.blood`.
+//
+// One file per kind and model, `dense-ID.vec` or `sparse-ID.vec`, all little endian:
+//   magic u64, xxh64 of the rest u64, row count u64, dense dimension u64 (0 if sparse),
+//   then per row: xxh64 of the text u64, and the row. A dense row is `dim` f32 values with
+//   unit length. A sparse row is n u32, n u32 term ids, n f32 weights.
+namespace hmm
+
+const CACHE_MAGIC: u64 = 0x31_43_45_56_4d_4d_48 // "HMMVEC1"
+const CACHE_HEADER: u64 = 32
+const MAX_DIM: u64 = 65536
+
+/// Rows for one list of texts. Row numbers are positions in that list.
+pub struct Cache {
+    priv path: str
+    priv sparse: bool
+    priv dim: u64
+    priv data: std.bytes.Bytes
+    priv keys: Vec<u64>
+    // Offset of each text's row in `data`; 0 means no row yet.
+    priv at: Vec<u64>
+    priv stored: u64
+    priv dirty: bool
+}
+
+@derive(Copy)
+pub struct Hit { pub row: u64, pub score: f64 }
+
+priv fn push_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn f32_at(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+// Offsets of the stored rows by key, or `None` for a damaged file.
+priv fn cache_rows(data: [u8], sparse: bool) -> Option<Map<u64, u64>> {
+    let len = data.len()
+    if len < CACHE_HEADER || std.bytes.load_u64_le(data, 0) != CACHE_MAGIC { return .None }
+    if std.bytes.load_u64_le(data, 8) != std.hash.xxh64(data[16..len], 0) { return .None }
+    let n = std.bytes.load_u64_le(data, 16)
+    let dim = std.bytes.load_u64_le(data, 24)
+    if dim > MAX_DIM || n > len { return .None }
+    let rows: Map<u64, u64> = Map.new()
+    let at = CACHE_HEADER
+    for _ in 0..n {
+        if len - at < 12 { return .None }
+        let key = std.bytes.load_u64_le(data, at)
+        at += 8
+        let size = if sparse { 4 + std.bytes.load_u32_le(data, at).to_u64() * 8 } else { dim * 4 }
+        if size > len - at { return .None }
+        rows.insert(key, at)
+        at += size
+    }
+    if at != len { return .None }
+    .Some(move rows)
+}
+
+/// Opens the cache of model `id` in `dir` for `texts`. A missing or damaged file gives no rows.
+pub fn Cache.open(dir: str, id: str, sparse: bool, texts: [str]) -> Cache needs { std.sys.Fs } {
+    let kind = if sparse { "sparse" } else { "dense" }
+    let path = std.path.join(dir, "$kind-$id.vec")
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut data) catch { std.sys.IoError { .. } => data.clear() }
+    let rows: Map<u64, u64> = Map.new()
+    let dim: u64 = 0
+    if cache_rows(data.view_of(), sparse) is .Some(found) {
+        rows = found.clone()
+        dim = std.bytes.load_u64_le(data.view_of(), 24)
+    } else {
+        data.clear()
+    }
+    // New rows are appended, so offset 0 must never be a row.
+    if data.is_empty() { data.push_u64_le(0) }
+    let keys: Vec<u64> = Vec.with_capacity(texts.len())
+    let at: Vec<u64> = Vec.with_capacity(texts.len())
+    for text in texts {
+        let key = std.hash.xxh64(std.bytes.of_str(text), 0)
+        keys.push(key)
+        at.push(rows.lookup(key) ?? 0)
+    }
+    Cache { path, sparse, dim, data, keys, at, stored: rows.len(), dirty: false }
+}
+
+/// Texts that still need a row.
+pub fn Cache.missing(c: Cache) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.at.len() { if c.at[i] == 0 { out.push(i) } }
+    out
+}
+
+/// Stores a dense row, scaled to unit length. A row of another dimension is ignored.
+pub fn Cache.put_dense(mut c: Cache, row: u64, values: [f32]) {
+    let dim = values.len()
+    if c.sparse || dim == 0 || dim > MAX_DIM || (c.dim != 0 && c.dim != dim) { return }
+    c.dim = dim
+    c.at[row] = c.data.len()
+    let scale = unit_scale(values)
+    for v in values { push_f32(mut c.data, v * scale) }
+    c.dirty = true
+}
+
+pub fn Cache.put_sparse(mut c: Cache, row: u64, ids: [u32], values: [f32]) {
+    if !c.sparse || ids.len() != values.len() { return }
+    c.at[row] = c.data.len()
+    c.data.push_u32_le(ids.len().to_u32())
+    for id in ids { c.data.push_u32_le(id) }
+    for v in values { push_f32(mut c.data, v) }
+    c.dirty = true
+}
+
+priv fn unit_scale(values: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in values { sum += v * v }
+    if sum > 0.0 { 1.0 / std.f32.sqrt(sum) } else { 0.0 }
+}
+
+priv fn cache_row_size(c: Cache, at: u64) -> u64 {
+    if c.sparse { 4 + std.bytes.load_u32_le(c.data.view_of(), at).to_u64() * 8 } else { c.dim * 4 }
+}
+
+/// Writes the rows of the current texts and drops all others. The write is atomic and a new
+/// file has mode 0600; when two processes save, the last one wins.
+pub fn Cache.save(c: Cache) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for at in c.at { if at != 0 { n += 1 } }
+    if !c.dirty && n == c.stored { return }
+    let body = std.bytes.Bytes.with_capacity(c.data.len())
+    body.push_u64_le(n)
+    body.push_u64_le(c.dim)
+    for i in 0..c.at.len() {
+        let at = c.at[i]
+        if at == 0 { continue }
+        body.push_u64_le(c.keys[i])
+        body.push_bytes(c.data.view_of()[at..at + cache_row_size(c, at)])
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16)
+    out.push_u64_le(CACHE_MAGIC)
+    out.push_u64_le(std.hash.xxh64(body.view_of(), 0))
+    out.push_bytes(body.view_of())
+    std.sys.Fs.make_dir_all(std.path.parent(c.path) catch { NotFound => "." })?
+    // `write`, not `write_atomic`: it also creates the file with mode 0600.
+    std.sys.Fs.write(c.path, std.bytes.Bytes.into_vec(move out))?
+}
+
+/// Cosine of every cached row with `query`, in row order.
+pub fn Cache.scan_dense(c: Cache, query: [f32]) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let dim = c.dim
+    if c.sparse || dim == 0 || query.len() != dim { return hits }
+    let scale = unit_scale(query)
+    let q = Vec.with_capacity<f32>(dim)
+    for v in query { q.push(v * scale) }
+    let data = c.data.view_of()
+    let wide = dim / 8 * 8
+    for i in 0..c.at.len() {
+        let at = c.at[i]
+        if at == 0 { continue }
+        let acc = std.simd.f32x8.splat(0.0)
+        let j: u64 = 0
+        while j < wide {
+            let row = std.simd.f32x8.load(data, at + j * 4)
+            acc = std.simd.f32x8.add(acc, std.simd.f32x8.mul(std.simd.f32x8.load_slice(q.view_of(), j), row))
+            j += 8
+        }
+        let score = std.simd.f32x8.reduce_add(acc)
+        for j in wide..dim { score += q[j] * f32_at(data, at + j * 4) }
+        hits.push(Hit { row: i, score: score.to_f64() })
+    }
+    hits
+}
+
+/// Dot product of every cached row with the query terms; rows that share no term are left out.
+pub fn Cache.scan_sparse(c: Cache, ids: [u32], values: [f32]) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    if !c.sparse || ids.len() != values.len() { return hits }
+    let top: u64 = 0
+    for id in ids { top = std.num.max(top, id.to_u64() + 1) }
+    let weights = Vec.filled<f32>(top, 0.0)
+    for i in 0..ids.len() { weights[ids[i].to_u64()] = values[i] }
+    let data = c.data.view_of()
+    for i in 0..c.at.len() {
+        let at = c.at[i]
+        if at == 0 { continue }
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        let score: f32 = 0.0
+        for j in 0..n {
+            let id = std.bytes.load_u32_le(data, at + 4 + j * 4).to_u64()
+            if id < top { score += weights[id] * f32_at(data, at + 4 + (n + j) * 4) }
+        }
+        if score > 0.0 { hits.push(Hit { row: i, score: score.to_f64() }) }
+    }
+    hits
+}
+
+/// Best score first, then the lower row.
+pub fn hit_order(a: Hit, b: Hit) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.row < b.row { return .Less }
+    if a.row > b.row { return .Greater }
+    .Equal
+}
+
+priv fn has_code_mark(word: str) -> bool {
+    // Punctuation that ends a sentence is not a mark.
+    let end = word.len()
+    while end > 0 && (word.byte(end - 1) == '.' || word.byte(end - 1) == ':' || word.byte(end - 1) == '?') { end -= 1 }
+    for i in 0..end {
+        let c = word.byte(i)
+        if c == '_' || c == '.' || c == ':' || (i > 0 && std.text.is_ascii_upper(c)) { return true }
+    }
+    false
+}
+
+/// Weight of the dense list; the sparse list gets the rest. themble's 0.3, 0.5 and 0.7, with
+/// "literal" meant for a shell: a flag, path or pipe, or a known program as first word.
+pub fn query_alpha(query: str, programs: Set<str>) -> f64 {
+    let words = std.text.split_whitespace(query)
+    if words.is_empty() { return 0.5 }
+    let code = false
+    for w in words {
+        if w.starts_with("-") || w.starts_with("$") || w.starts_with("~") { return 0.3 }
+        for mark in ["/", "|", ">", "<", "&&", "="] { if w.contains(mark) { return 0.3 } }
+        if has_code_mark(w) { code = true }
+    }
+    // "git status" is a command, but "find large files" can be a question.
+    if programs.contains(words[0].clone()) { return if words.len() <= 2 { 0.3 } else { 0.5 } }
+    if words.len() == 1 { return if code || std.text.is_ascii_upper(words[0].byte(0)) { 0.3 } else { 0.5 } }
+    if code { 0.5 } else { 0.7 }
+}
+
+priv fn add_ranks(mut scores: Map<u64, f64>, mut hits: Vec<Hit>, weight: f64, pool: u64) {
+    hits.sort_by(hit_order)
+    for i in 0..std.num.min(pool, hits.len()) {
+        let row = hits[i].row
+        let sum = scores.lookup(row) ?? 0.0
+        scores.insert(row, sum + weight / (61.0 + i.to_f64()))
+    }
+}
+
+/// Reciprocal rank fusion of the two scans, the best `k` rows. `rows` is the number of texts.
+/// Without dense hits the sparse scores are ranked as they are.
+pub fn fuse(alpha: f64, move dense: Vec<Hit>, move sparse: Vec<Hit>, rows: u64, k: u64) -> Vec<Hit> {
+    let ranked: Vec<Hit> = []
+    if dense.is_empty() {
+        ranked = move sparse
+    } else {
+        let pool = if k < 10 { 50 } else if k > rows / 5 { rows } else { k * 5 }
+        let scores: Map<u64, f64> = Map.new()
+        add_ranks(mut scores, mut dense, alpha, pool)
+        add_ranks(mut scores, mut sparse, 1.0 - alpha, pool)
+        for row in scores.keys_view() { ranked.push(Hit { row, score: scores.lookup(row) ?? 0.0 }) }
+    }
+    ranked.sort_by(hit_order)
+    ranked.slice(0, std.num.min(k, ranked.len()))
+}

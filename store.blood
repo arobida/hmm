@@ -1,6 +1,6 @@
 namespace hmm
 
-priv const SCHEMA_VERSION: i64 = 1
+priv const SCHEMA_VERSION: i64 = 2
 priv const OPEN_TRIES: u64 = 500
 priv const SCHEMA_1: [str; 5] = [
     "create table sessions (id text primary key, user text not null, host text not null, shell text not null) without rowid",
@@ -8,6 +8,12 @@ priv const SCHEMA_1: [str; 5] = [
     "create index commands_by_command on commands(command, started_at)",
     "create index commands_by_directory on commands(directory, started_at)",
     "create unique index commands_by_uuid on commands(uuid)",
+]
+priv const SCHEMA_2: [str; 4] = [
+    "create index commands_by_session on commands(session, started_at)",
+    "create table file_selections (id integer primary key, root text not null, path text not null, mode text not null, query text not null, selected_at real not null, cwd text)",
+    "create index file_selections_by_root on file_selections(root, path)",
+    "create table command_selections (id integer primary key, query text not null, command text not null, kind text not null, directory text not null, selected_at real not null)",
 ]
 
 @derive(Copy, std.Show, std.Eq)
@@ -93,6 +99,12 @@ priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.E
             let _ = db.exec(sql)?
         }
         let _ = db.exec("pragma user_version = 1")?
+    }
+    if schema_version(mut db)? < 2 {
+        for sql in SCHEMA_2 {
+            let _ = db.exec(sql)?
+        }
+        let _ = db.exec("pragma user_version = 2")?
     }
 }
 

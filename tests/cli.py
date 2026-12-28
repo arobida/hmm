@@ -108,6 +108,43 @@ class Cli(unittest.TestCase):
             list(pool.map(lambda i: self.home.record(f"echo {i}"), range(8)))
         self.assertEqual(sorted(self.home.commands()), [f"echo {i}" for i in range(8)])
 
+    def test_parallel_upgrade_of_a_version_1_database(self):
+        home = self.home
+        home.record("echo old")
+        db = sqlite3.connect(home.db)
+        db.executescript("drop table command_selections; drop table file_selections; drop index commands_by_session; pragma user_version = 1;")
+        db.close()
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda i: home.record(f"echo {i}"), range(16)))
+        db = sqlite3.connect(home.db)
+        self.assertEqual(db.execute("pragma user_version").fetchone()[0], 2)
+        self.assertEqual(db.execute("pragma integrity_check").fetchone()[0], "ok")
+        self.assertEqual(db.execute("select count(*) from commands").fetchone()[0], 17)
+        db.execute("select count(*) from command_selections, file_selections")
+        db.close()
+
+    def test_suggest_and_context(self):
+        home = self.home
+        self.assertEqual(home.run("suggest", "--json", "--dir", str(home.dir)), "[]\n")
+        project = home.dir / "project"
+        (project / "a" / "b").mkdir(parents=True)
+        (project / "Makefile").write_text("docs:\n\ttouch NEVER\n")
+        (home.dir / "link").symlink_to(project / "a" / "b")
+        home.record("echo here\x1b[2J", directory=str(project))
+        home.record("ls", directory=str(project), start="1700000001")
+        rows = json.loads(home.run("suggest", "echo", "--json", "--dir", str(project)))
+        self.assertEqual([r["command"] for r in rows], ["echo here\x1b[2J"])
+        self.assertEqual(rows[0]["runsHere"], 1)
+        self.assertEqual(sorted(rows[0]), ["command", "lastExitCode", "lastRun", "runs", "runsHere", "score", "why"])
+        self.assertEqual(home.run("suggest", "echo", "--dir", str(project)), "echo here^[[2J\n")
+        self.assertEqual(home.run("suggest", "make", "--dir", str(home.dir / "link")), "make -C ../.. docs\n")
+        self.assertFalse((project / "NEVER").exists())
+        context = json.loads(home.run("context", "--json", "--dir", str(project)))
+        self.assertEqual(context["projects"][0]["scripts"], {"Makefile": ["docs"]})
+        self.assertIn("project    ", home.run("context", "--dir", str(project)))
+        home.env["HMM_RANKING_OFF"] = "script,nope"
+        self.assertIn("nope", home.run("suggest", "--dir", str(project), code=1))
+
     def test_import_smcli_twice(self):
         home = self.home
         source = home.dir / ".local/state/smcli/history.db"
@@ -171,9 +208,9 @@ class Cli(unittest.TestCase):
         self.assertIn(TOKEN.encode(), home.files())
         home.configure()
         dry = home.run("prune", "--dry-run")
-        self.assertEqual(dry, "echo ***\ntool\nwould prune 2\n")
+        self.assertEqual(dry, "echo ***\ntool\nwould prune 2 commands, 0 picks\n")
         self.assertEqual(len(home.commands()), 3)
-        self.assertEqual(home.run("prune"), "pruned 2\n")
+        self.assertEqual(home.run("prune"), "pruned 2 commands, 0 picks\n")
         self.assertEqual(home.commands(), ["ls"])
         self.assertNotIn(TOKEN.encode(), home.files())
         db = sqlite3.connect(home.db)
@@ -187,7 +224,7 @@ class Cli(unittest.TestCase):
         for command in ("record", "shell-init", "history", "import", "prune"):
             self.assertIn(f"usage: hmm {command}", home.run(command, "--help"))
         self.assertEqual(home.run("--version"), "hmm 0.1.0\n")
-        for args in ((), ("suggest",), ("history", "--limit", "x"), ("shell-init", "sh"), ("record",), ("prune", "-n")):
+        for args in ((), ("context", "x"), ("history", "--limit", "x"), ("shell-init", "sh"), ("record",), ("prune", "-n")):
             home.run(*args, code=2)
         for shell in ("zsh", "bash", "fish"):
             self.assertIn(BINARY, home.run("shell-init", shell))

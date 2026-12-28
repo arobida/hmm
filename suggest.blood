@@ -1,0 +1,388 @@
+namespace hmm
+
+// `hmm suggest`: collects the evidence for ranking (history, project, PATH, files) and
+// prints the result as smcli does. Nothing found in a repository is ever run.
+
+pub struct SuggestRequest {
+    pub user: str
+    pub directory: str
+    pub prefix: str = ""
+    pub limit: u64 = 10
+    pub now: f64
+    pub session: Option<str> = .None
+    /// The caller's PATH.
+    pub path: Option<str> = .None
+    pub off: Set<str> = Set.new()
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Suggestion {
+    pub command: str
+    @std.Json(omit_empty)
+    pub expanded_command: Option<str> = .None
+    pub score: f64
+    pub runs: u64
+    pub runs_here: u64
+    pub last_run: str
+    pub last_exit_code: i64
+    @std.Json(omit_empty)
+    pub why: Option<Vec<str>> = .None
+}
+
+const SHELL_PATH_BYTES: u64 = 32768
+/// Shell evidence is looked up for this many of the best commands.
+const EVIDENCE_POOL: u64 = 40
+
+/// The `..` steps from `directory` up to `root`, .None at the root.
+priv fn way_up(directory: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let from = std.sys.Fs.resolve(directory) catch { std.sys.IoError {} => return .None }
+    let to = std.sys.Fs.resolve(root) catch { std.sys.IoError {} => return .None }
+    let below = std.text.strip_prefix(from, "$to/") catch { NotFound {} => return .None }
+    let steps: Vec<str> = []
+    for part in below.split("/") {
+        if !part.is_empty() {
+            steps.push("..")
+        }
+    }
+    if steps.is_empty() { .None } else { .Some(std.text.join(steps, "/")) }
+}
+
+pub fn rank_context(project: ProjectContext, off: Set<str>) -> RankContext needs { std.sys.Fs } {
+    let context = RankContext { off: off.clone() }
+    let up: Option<str> = .None
+    if !project.projects.is_empty() {
+        context.project_root = .Some(project.projects[0].root.clone())
+        context.project_kind = .Some(project.projects[0].kind.clone())
+        up = way_up(project.directory, project.projects[0].root)
+    }
+    context.candidates = project_candidates(project, up)
+    context.programs = project_programs(project)
+    context
+}
+
+// ---- history evidence ----
+
+priv fn load_board(mut db: bsqlite.Database, r: SuggestRequest, context: RankContext) -> Board needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let sql = "select c.command, c.expanded_command, c.directory, c.started_at, c.exit_code from commands c join sessions s on s.id = c.session where s.user = ? and c.deleted_at is null"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(r.user)]
+    if !r.prefix.is_empty() {
+        if context.uses("alias") {
+            sql.push(" and (instr(c.command, ?) = 1 or instr(c.expanded_command, ?) = 1)")
+            params.push(bsqlite.OwnedVal.text(r.prefix))
+        } else {
+            sql.push(" and instr(c.command, ?) = 1")
+        }
+        params.push(bsqlite.OwnedVal.text(r.prefix))
+    }
+    sql.push(" order by c.started_at, c.id")
+    let rows = db.query_params(sql, params)?
+    let query = Query { here: trim_slash(r.directory), now: r.now }
+    if context.kind().is_some() {
+        let seen: Set<str> = Set.new()
+        for i in 0..rows.len() {
+            let directory = text_at(rows, i, 2)?
+            if directory == query.here || context.in_project(directory) || nested(query.here, directory) || !seen.insert(directory.clone()) {
+                continue
+            }
+            if directory_kind(directory) is .Some(kind) {
+                query.kinds.insert(move directory, kind)
+            }
+        }
+    }
+    let board = Board {}
+    for i in 0..rows.len() {
+        let run = Run {
+            command: text_at(rows, i, 0)?,
+            expanded: opt_text_at(rows, i, 1)?,
+            directory: text_at(rows, i, 2)?,
+            started_at: real_at(rows, i, 3)?,
+            exit_code: int_at(rows, i, 4)?,
+        }
+        board.add(run, query, context)
+    }
+    board
+}
+
+priv fn trim_slash(directory: str) -> str {
+    if directory.len() > 1 && directory.ends_with("/") { directory[0..directory.len() - 1].clone() } else { directory.clone() }
+}
+
+/// The last command of the session that is not hmm's or smcli's own, and what followed it anywhere.
+priv fn load_transitions(mut db: bsqlite.Database, user: str, session: str, mut history: History) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    // shortcut: only the last 100 runs of the session are searched for a command that is not our own.
+    let last = db.query_params(
+        "select c.command, c.expanded_command from commands c join sessions s on s.id = c.session where c.session = ? and s.user = ? and c.deleted_at is null order by c.started_at desc, c.id desc limit 100",
+        [bsqlite.OwnedVal.text(session), bsqlite.OwnedVal.text(user)],
+    )?
+    let typed = ""
+    for i in 0..last.len() {
+        let command = text_at(last, i, 0)?
+        let expanded = opt_text_at(last, i, 1)?
+        if !is_own_command(expanded ?? command.clone()) {
+            history.previous = .Some(command_key(command, expanded))
+            typed = move command
+            break
+        }
+    }
+    let .Some(previous) = history.previous else { return }
+    let rows = db.query_params(
+        "select c.session, c.command, c.expanded_command from commands c join sessions s on s.id = c.session where s.user = ? and c.deleted_at is null and c.session in (select session from commands where command = ?) order by c.session, c.started_at, c.id",
+        [bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(typed)],
+    )?
+    let own: Map<str, bool> = Map.new()
+    let in_session = ""
+    let before = ""
+    for i in 0..rows.len() {
+        let id = text_at(rows, i, 0)?
+        let command = text_at(rows, i, 1)?
+        let expanded = opt_text_at(rows, i, 2)?
+        let key = command_key(command, expanded)
+        // Parsing every run is slow, and a history repeats itself.
+        let skip = if own.lookup(key.clone()) is .Some(known) {
+            known
+        } else {
+            let found = is_own_command(expanded ?? command.clone())
+            own.insert(key.clone(), found)
+            found
+        }
+        if skip {
+            continue
+        }
+        if id == in_session && before == previous {
+            history.followers.insert(key.clone(), (history.followers.lookup(key.clone()) ?? 0) + 1)
+        }
+        in_session = move id
+        before = move key
+    }
+}
+
+/// The most recent picks, oldest first; older ones have faded anyway.
+priv fn load_picks(mut db: bsqlite.Database) -> Vec<Pick> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select query, command, selected_at from command_selections order by id desc limit 5000")?
+    let picks: Vec<Pick> = []
+    for i in 0..rows.len() {
+        let at = rows.len() - 1 - i
+        picks.push(Pick { query: text_at(rows, at, 0)?, command: text_at(rows, at, 1)?, time: real_at(rows, at, 2)? })
+    }
+    picks
+}
+
+// ---- shell evidence ----
+
+priv fn is_builtin(program: str) -> bool {
+    match program {
+        "." | ":" | "alias" | "bg" | "bind" | "break" | "builtin" | "cd" | "command" | "continue" | "declare" | "dirs" | "disown" | "echo" | "enable" | "eval" | "exec" | "exit" | "export" | "false" | "fc" | "fg" | "getopts" | "hash" | "help" | "history" | "jobs" | "kill" | "let" | "local" | "logout" | "popd" | "printf" | "pushd" | "pwd" | "read" | "readonly" | "return" | "set" | "shift" | "source" | "test" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask" | "unalias" | "unset" | "wait" => true,
+        _ => false,
+    }
+}
+
+priv fn program_name_chars(program: str) -> bool {
+    for c in program.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+' || c == '.') {
+            return false
+        }
+    }
+    !program.is_empty()
+}
+
+/// A compiled program, or a script with a body. A bare shebang line is a shim: unknown.
+priv fn is_real_program(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, 256, mut head)?
+    if n < 2 {
+        return false
+    }
+    let text = std.text.from_utf8_lossy(head.view_of())
+    if !text.starts_with("#!") {
+        return true
+    }
+    let end = text.find("\n") catch { NotFound {} => return n == 256 }
+    !text[end + 1..text.len()].trim().is_empty()
+}
+
+/// Whether the first `program` on `path` is executable. A relative or oversized PATH is unknown.
+// shortcut: smcli also skips network mounts (statfs, needs FFI); add it if a PATH on one stalls suggest.
+pub fn on_path(program: str, path: str) -> bool needs { std.sys.Fs } {
+    if !program_name_chars(program) || is_builtin(program) || path.len() > SHELL_PATH_BYTES {
+        return false
+    }
+    let folders: Vec<str> = []
+    for folder in path.split(":") {
+        if folder.is_empty() {
+            continue
+        }
+        if !folder.starts_with("/") {
+            return false
+        }
+        folders.push(folder.clone())
+    }
+    if folders.len() > 64 {
+        return false
+    }
+    for folder in folders {
+        let candidate = "$folder/$program"
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate)) catch { std.sys.IoError {} => continue }
+        // Mode 0 means the file system does not track permissions.
+        if info.kind != std.sys.FileKind.File || (info.mode != 0 && info.mode.to_u64() & 73 == 0) {
+            continue
+        }
+        return is_real_program(candidate) catch { std.sys.IoError {} => false }
+    }
+    false
+}
+
+priv fn reads_files(program: str) -> bool {
+    match program {
+        "cat" | "bat" | "less" | "more" | "head" | "tail" | "wc" | "file" | "vim" | "nvim" | "vi" | "nano" | "emacs" | "hx" | "code" | "open" | "source" | "." => true,
+        _ => false,
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let _info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError {} => return false }
+    true
+}
+
+/// Whether a file argument of a command that reads files exists relative to `directory`. No expansion.
+pub fn file_present(words: Vec<str>, directory: str) -> bool needs { std.sys.Fs } {
+    if words.is_empty() || !directory.starts_with("/") || !reads_files(words[0]) {
+        return false
+    }
+    let looked: u64 = 0
+    for i in 1..words.len() {
+        let word = words[i].clone()
+        let special = false
+        for c in word.chars() {
+            special = special || c == '$' || c == '*' || c == '?' || c == '~' || c == '!' || c == '[' || c == ']' || c == '{' || c == '}' || c == '<' || c == '>' || c == '|' || c == '&' || c == ';' || c == '`' || c == '\\'
+        }
+        if word.starts_with("-") || special || !(word.contains("/") || word.contains(".") || word.contains(" ")) {
+            continue
+        }
+        looked += 1
+        let path = if word.starts_with("/") { word.clone() } else { "$directory/$word" }
+        if exists(path) {
+            return true
+        }
+        if looked == 4 {
+            break
+        }
+    }
+    false
+}
+
+priv fn add_shell_evidence(mut board: Board, r: SuggestRequest, context: RankContext) needs { std.sys.Fs } {
+    let use_path = context.uses("path") && r.path.is_some()
+    let use_files = context.uses("files")
+    if !use_path && !use_files {
+        return
+    }
+    let pool = board.ranked(EVIDENCE_POOL, context)
+    let available: Set<str> = Set.new()
+    let present: Set<str> = Set.new()
+    let programs: Map<str, bool> = Map.new()
+    for item in pool {
+        let text = if context.uses("alias") { primary_of(item.key) } else { command_parts(item.key).command.clone() }
+        let .Some(words) = shell_words(text) else { continue }
+        if words.is_empty() {
+            continue
+        }
+        if use_path {
+            let program = words[0].clone()
+            let found = if programs.lookup(program.clone()) is .Some(known) {
+                known
+            } else {
+                let looked = on_path(program, r.path ?? "")
+                programs.insert(move program, looked)
+                looked
+            }
+            if found {
+                let _ = available.insert(item.key.clone())
+            }
+        }
+        if use_files && file_present(words, r.directory) {
+            let _ = present.insert(item.key.clone())
+        }
+    }
+    board.apply_shell_evidence(context, available, present)
+}
+
+// ---- suggest ----
+
+/// Commands to run next in `r.directory`: history that starts with the prefix, plus what the project and
+/// Git state offer.
+pub fn suggest(mut db: bsqlite.Database, r: SuggestRequest) -> Vec<Suggestion> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let context = rank_context(discover_context(r.directory), r.off)
+    let board = load_board(mut db, r, context)?
+    let history = History {}
+    if context.uses("transition") {
+        if r.session is .Some(session) {
+            load_transitions(mut db, r.user, session, mut history)?
+        }
+    }
+    if context.uses("selection") {
+        history.picks = load_picks(mut db)?
+    }
+    board.apply_signals(r.prefix, Query { here: trim_slash(r.directory), now: r.now }, context, history)
+    add_shell_evidence(mut board, r, context)
+    let out: Vec<Suggestion> = []
+    for item in board.ranked(r.limit, context) {
+        let parts = command_parts(item.key)
+        out.push(Suggestion {
+            command: parts.command.clone(),
+            expanded_command: parts.expanded.clone(),
+            score: item.score,
+            runs: item.runs,
+            runs_here: item.runs_here,
+            last_run: if item.last_run is .Some(at) { "${iso_millis(at)[0..19]}Z" } else { "" },
+            last_exit_code: item.last_exit_code,
+            why: if item.why.is_empty() { .None } else { .Some(item.why.clone()) },
+        })
+    }
+    out
+}
+
+pub fn suggestions_json(suggestions: Vec<Suggestion>) -> str {
+    std.json.encode_pretty(suggestions)
+}
+
+/// Makes control characters visible, as smcli's picker does.
+pub fn visible(text: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for c in text.chars() {
+        if c == 10 {
+            out.push("↵ ")
+        } else if c == 9 {
+            out.push("  ")
+        } else if c < 32 {
+            out.push("^")
+            std.text.push_char(mut out, std.text.Char(c + 64))
+        } else if c == 127 {
+            out.push("^?")
+        } else if c >= 128 && c < 160 {
+            let high = (c / 16).to_u64()
+            let low = (c % 16).to_u64()
+            out.push("<U+00${hex[high..high + 1]}${hex[low..low + 1]}>")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+/// One command a line, as `typed  ↦ expansion` for an alias.
+pub fn suggestions_text(suggestions: Vec<Suggestion>) -> str {
+    let out = ""
+    for i in 0..suggestions.len() {
+        let line = suggestions[i].command.clone()
+        if suggestions[i].expanded_command is .Some(e) {
+            line = "$line  ↦ $e"
+        }
+        out.push(visible(line))
+        out.push("\n")
+    }
+    out
+}

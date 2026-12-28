@@ -1,8 +1,10 @@
 namespace hmm
 
 /// `commands` are the refused commands, oldest first, with likely secrets masked.
+/// `picks` counts the refused rows of the two selection tables.
 pub struct PruneReport {
     pub commands: Vec<str>
+    pub picks: u64
 }
 
 /// Removes every row the filter refuses, soft-deleted rows included, and sessions left empty.
@@ -10,16 +12,16 @@ pub struct PruneReport {
 pub fn prune(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter, dry_run: bool) -> PruneReport needs { std.sys.Fs } fails { bsqlite.Error, StoreError, PruneError } {
     if dry_run {
         let found = refused_rows(mut db, filter, mask)?
-        return PruneReport { commands: found.commands.clone() }
+        return PruneReport { commands: found.commands.clone(), picks: refused_picks(mut db, filter)?.len() + refused_files(mut db, filter)?.len() }
     }
-    let commands = db.transaction_immediate({ tx => delete_refused(mut tx, filter, mask)? })?
+    let done = db.transaction_immediate({ tx => delete_refused(mut tx, filter, mask)? })?
     // Always, also with nothing to delete: an earlier run can have stopped before this step.
     let _ = db.exec("vacuum")?
     let state = db.query("pragma wal_checkpoint(truncate)")?
     if int_at(state, 0, 0)? != 0 {
         fail PruneError.NotErased
     }
-    PruneReport { commands: move commands }
+    done
 }
 
 @derive(Copy, std.Show, std.Eq)
@@ -51,11 +53,53 @@ priv fn refused_rows(mut db: bsqlite.Database, filter: CaptureFilter, mask: Capt
     found
 }
 
-priv fn delete_refused(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+priv fn delete_refused(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter) -> PruneReport needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
     let found = refused_rows(mut db, filter, mask)?
     for id in found.ids {
         let _ = db.exec_params("delete from commands where id = ?", [bsqlite.OwnedVal.Int(id)])?
     }
     let _ = db.exec("delete from sessions where id not in (select session from commands)")?
-    found.commands.clone()
+    let picks = refused_picks(mut db, filter)?
+    for id in picks {
+        let _ = db.exec_params("delete from command_selections where id = ?", [bsqlite.OwnedVal.Int(id)])?
+    }
+    let files = refused_files(mut db, filter)?
+    for id in files {
+        let _ = db.exec_params("delete from file_selections where id = ?", [bsqlite.OwnedVal.Int(id)])?
+    }
+    PruneReport { commands: found.commands.clone(), picks: picks.len() + files.len() }
+}
+
+/// Learned command picks: the command, its alias expansion or the typed query is refused.
+priv fn refused_picks(mut db: bsqlite.Database, filter: CaptureFilter) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select id, command, query, directory from command_selections")?
+    let ids: Vec<i64> = []
+    for r in 0..rows.len() {
+        let parts = command_parts(text_at(rows, r, 1)?)
+        let query = text_at(rows, r, 2)?
+        let directory = text_at(rows, r, 3)?
+        let allowed = CaptureFilter.allows(filter, parts.command, directory) && (query.is_empty() || CaptureFilter.allows(filter, query, directory))
+        if allowed && parts.expanded is .Some(e) {
+            allowed = CaptureFilter.allows(filter, e, directory)
+        }
+        if !allowed {
+            ids.push(int_at(rows, r, 0)?)
+        }
+    }
+    ids
+}
+
+/// Learned file picks: the path or the typed query is refused.
+priv fn refused_files(mut db: bsqlite.Database, filter: CaptureFilter) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select id, path, query, root, cwd from file_selections")?
+    let ids: Vec<i64> = []
+    for r in 0..rows.len() {
+        let query = text_at(rows, r, 2)?
+        let root = text_at(rows, r, 3)?
+        let cwd = opt_text_at(rows, r, 4)? ?? root.clone()
+        if !CaptureFilter.allows(filter, text_at(rows, r, 1)?, root) || (!query.is_empty() && !CaptureFilter.allows(filter, query, cwd)) {
+            ids.push(int_at(rows, r, 0)?)
+        }
+    }
+    ids
 }

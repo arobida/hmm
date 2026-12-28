@@ -1,0 +1,190 @@
+namespace hmm
+
+priv fn context_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound {} => "/" })?
+    std.sys.write_text(path, text)?
+}
+
+priv fn context_names(p: Project, file: str) -> Vec<str> {
+    for i in 0..p.scripts.len() {
+        if p.scripts[i].file == file {
+            return p.scripts[i].names.clone()
+        }
+    }
+    []
+}
+
+test "context: discovers projects, scripts and Git state" {
+    provide { std.sys.MemFs } {
+        context_put("/r/.git/HEAD", "ref: refs/heads/main\n")?
+        context_put("/r/.git/rebase-merge/done", "x")?
+        context_put("/r/package.json", "{\"name\":\"web\",\"scripts\":{\"test\":\"x\",\"dev\":\"y\"}}")?
+        context_put("/r/yarn.lock", "")?
+        context_put("/r/tools/Makefile", ".PHONY: a\nlint fmt:\n\techo\nX := 1\n")?
+        let c = discover_context("/r/tools")
+        assert((c.repo_relative ?? "") == "tools")
+        assert((c.project_relative ?? "") == ".")
+        assert(c.projects.len() == 2)
+        assert(context_names(c.projects[0], "Makefile") == ["lint", "fmt"])
+        assert(context_names(c.projects[1], "package.json") == ["dev", "test"])
+        assert((c.projects[1].package_manager ?? "") == "yarn")
+        assert((c.projects[1].name ?? "") == "web")
+        if c.repository is .Some(r) {
+            assert((r.branch ?? "") == "main")
+            assert((r.operation ?? "") == "rebase")
+            assert(!r.linked_worktree)
+        } else {
+            assert(false)
+        }
+    }
+}
+
+test "context: linked worktree, detached head and repository root" {
+    provide { std.sys.MemFs } {
+        context_put("/main/.git/HEAD", "ref: refs/heads/main")?
+        context_put("/main/.git/worktrees/w/HEAD", "0123456789abcdef")?
+        context_put("/main/.git/worktrees/w/commondir", "../..")?
+        context_put("/main/.git/worktrees/w/BISECT_LOG", "")?
+        context_put("/wt/.git", "gitdir: /main/.git/worktrees/w")?
+        context_put("/wt/a/x", "")?
+        context_put("/plain/x", "")?
+        let c = discover_context("/wt/a")
+        if c.repository is .Some(r) {
+            assert(r.linked_worktree)
+            assert(r.common_dir == "/main/.git")
+            assert((r.head ?? "") == "0123456")
+            assert(r.branch.is_none())
+            assert((r.operation ?? "") == "bisect")
+        } else {
+            assert(false)
+        }
+        assert((repository_root("/wt/a") ?? "") == "/wt")
+        assert(repository_root("/plain").is_none())
+    }
+}
+
+test "context: directory kind is the nearest project's primary kind" {
+    provide { std.sys.MemFs } {
+        context_put("/m/crate/Cargo.toml", "{}")?
+        context_put("/m/crate/Makefile", "")?
+        context_put("/m/crate/src/deep/x", "")?
+        context_put("/m/mono/package.json", "{}")?
+        context_put("/m/mono/pkg/Makefile", "")?
+        context_put("/m/mono/inner/.git/HEAD", "x")?
+        context_put("/m/mono/inner/src/x", "")?
+        assert((directory_kind("/m/crate/src/deep") ?? "") == "rust")
+        assert((directory_kind("/m/mono/pkg") ?? "") == "make")
+        assert((directory_kind("/m/mono") ?? "") == "node")
+        assert(directory_kind("/m/mono/inner/src").is_none())
+        assert(directory_kind("/m/gone").is_none())
+        std.sys.Fs.symlink("/m/crate", "/m/link")?
+        assert((directory_kind("/m/link") ?? "") == "rust")
+        assert((manifest_kind("GNUmakefile") ?? "") == "make")
+    }
+}
+
+test "context: every manifest format names its scripts" {
+    provide { std.sys.MemFs } {
+        context_put("/p/Package.swift", ".package(url: \"u\")\n.executableTarget(name: \"App\"),\n.target(name: \"Lib\", dependencies: [.product(name: \"C\", package: \"C\")]),\n.macro(\n name: \"Str\"\n),\n.target(name: libName),\n.binaryTarget(name: \"Bin\")")?
+        context_put("/p/Cargo.toml", "[package]\nname = \"crate\"\n[[bin]]\nname = \"one\"\n[dependencies]\nname = \"no\"\n")?
+        context_put("/p/pyproject.toml", "[project]\nname = 'x'\n[project.scripts]\n\"go\" = \"a:b\"\n[tool.uv]\n")?
+        context_put("/p/go.mod", "module example.com/m\n")?
+        context_put("/p/composer.json", "{\"scripts\":{\"b\":1,\"a\":2,\"b\":3}}")?
+        context_put("/p/justfile", "set shell := x\nx := 1\n@quiet arg:\n  echo\nbuild:\n")?
+        context_put("/p/Taskfile.yml", "vars:\n  a:\ntasks:\n  one:\n    cmds:\n  \"two\":\n")?
+        context_put("/p/Rakefile", "task :spec do\nend\n  task 'db:up'\n")?
+        context_put("/p/gradlew", "")?
+        let c = discover_context("/p")
+        let p = c.projects[0].manifests
+        assert(c.projects[0].kind == "swift")
+        assert(p.contains("gradlew"))
+        assert(context_names(c.projects[0], "Package.swift") == ["App", "Lib", "Str"])
+        assert(context_names(c.projects[0], "Cargo.toml") == ["one"])
+        assert(context_names(c.projects[0], "pyproject.toml") == ["go"])
+        assert(context_names(c.projects[0], "composer.json") == ["a", "b"])
+        assert(context_names(c.projects[0], "justfile") == ["quiet", "build"])
+        assert(context_names(c.projects[0], "Taskfile.yml") == ["one", "two"])
+        assert(context_names(c.projects[0], "Rakefile") == ["spec", "db:up"])
+        assert((c.projects[0].package_manager ?? "") == "uv")
+    }
+}
+
+test "context: unknown package manager field is ignored" {
+    provide { std.sys.MemFs } {
+        context_put("/n/package.json", "{\"packageManager\":\"rm -rf /@1\"}")?
+        context_put("/n/pnpm-lock.yaml", "")?
+        assert((discover_context("/n").projects[0].package_manager ?? "") == "pnpm")
+        context_put("/n/package.json", "{\"packageManager\":\"bun@1.2\"}")?
+        assert((discover_context("/n").projects[0].package_manager ?? "") == "bun")
+    }
+}
+
+test "context: malformed, huge and non-UTF-8 manifests do not trap" {
+    provide { std.sys.MemFs } {
+        let bad = ["", "{", "[1]", "{\"scripts\":", "{\"scripts\":[1]}", "{\"scripts\":{\"a\":1}} x", "name = \"", "=", "tasks:\n  :\n", ": :\n@\n", "\u{e9}\u{e9}\u{e9}: \u{e9}"]
+        let files = ["package.json", "Cargo.toml", "pyproject.toml", "justfile", "Makefile", "Taskfile.yml", "go.mod", "Package.swift"]
+        std.sys.Fs.make_dir_all("/b")?
+        for i in 0..bad.len() {
+            for f in 0..files.len() {
+                std.sys.write_text("/b/${files[f]}", bad[i])?
+            }
+            let c = discover_context("/b")
+            assert(context_names(c.projects[0], "package.json").is_empty())
+        }
+        let raw: Vec<u8> = [255u8, 254u8, 0u8, 10u8, 97u8, 58u8, 10u8, 195u8]
+        for f in 0..files.len() {
+            std.sys.Fs.write_atomic("/b/${files[f]}", raw.view_of())?
+        }
+        let c = discover_context("/b")
+        assert(context_names(c.projects[0], "Makefile") == ["a"])
+        // Deep nesting is refused, not recursed into.
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("{\"scripts\":")
+        for _ in 0..100000 {
+            deep.push_str("[")
+        }
+        std.sys.write_text("/b/package.json", deep.to_str()?)?
+        assert(context_names(discover_context("/b").projects[0], "package.json").is_empty())
+        // 3 MB of targets: only the first MiB is read and at most 200 names are kept.
+        let big = std.bytes.Bytes.new()
+        for i in 0..300000u64 {
+            big.push_str("t")
+            big.push_u64(i)
+            big.push_str(":\n")
+        }
+        std.sys.write_text("/b/Makefile", big.to_str()?)?
+        assert(context_names(discover_context("/b").projects[0], "Makefile").len() == 200)
+        // Oversized .git pointer and HEAD.
+        context_put("/g/.git", "nonsense")?
+        assert(discover_context("/g").repository.is_none())
+        context_put("/h/.git/HEAD", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")?
+        assert(discover_context("/h").repository.is_some())
+    }
+}
+
+test "context: parses porcelain v2" {
+    let s = parse_git_status("# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -3\n1 M. rest\n2 .M rest\nu UU rest\n? file\n! ignored\n1 broken\n# branch.ab\n1 \u{e9}\n", 42.0)
+    assert(s.ahead == 2 && s.behind == 3)
+    assert(s.staged == 1 && s.unstaged == 1 && s.conflicted == 1 && s.untracked == 1)
+    assert((s.branch ?? "") == "main")
+    assert((s.upstream ?? "") == "origin/main")
+    let d = parse_git_status("# branch.oid (initial)\n# branch.head (detached)\n", 0.0)
+    assert(d.oid.is_none() && d.branch.is_none())
+}
+
+test "context: renders text and JSON with smcli's field names" {
+    let c = ProjectContext {
+        directory: "/r",
+        repository: .Some(Repository { root: "/r", git_dir: "/r/.git", common_dir: "/r/.git", linked_worktree: false, head: .Some("abc1234"), operation: .Some("merge") }),
+        projects: [Project { root: "/r", kind: "node", manifests: ["package.json"], name: .Some("w\u{1b}[2J"), package_manager: .Some("npm"), scripts: [ProjectScripts { file: "package.json", names: ["a", "b"] }] }],
+        repo_relative: .Some("."),
+        status: .Some(GitStatus { untracked: 2, ahead: 1, fetched_at: 1.5 }),
+    }
+    assert(render_context_text(c) == "directory  /r\nrepo       /r\nbranch     detached at abc1234  [merge in progress]\nstatus     2 untracked, ahead 1, behind 0\nin repo    .\nproject    /r (node, npm) \"w?[2J\"\n           package.json: a b\n")
+    let json = render_context_json(c)
+    let keys = ["\"gitDir\": \"/r/.git\"", "\"commonDir\"", "\"linkedWorktree\": false", "\"packageManager\": \"npm\"", "\"repoRelative\": \".\"", "\"fetchedAt\": 1.5", "\"statusPending\": false"]
+    for i in 0..keys.len() {
+        assert(json.contains(keys[i]))
+    }
+    assert(!json.contains("projectRelative") && !json.contains("\"branch\""))
+}

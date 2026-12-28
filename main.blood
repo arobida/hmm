@@ -195,24 +195,67 @@ priv fn run_prune(dry_run: bool) needs { std.sys.Host } fails { std.sys.IoError,
     let config = load_settings()?
     let filter = filter_of(config)?
     let found: Vec<str> = []
+    let picks: u64 = 0
     if std.sys.Fs.exists(database_path()?)? {
         let db = open_history()?
         defer bsqlite.Database.close(move db)
         let done = prune(mut db, filter, mask_of(config)?, dry_run)?
         found = done.commands.clone()
+        picks = done.picks
     }
     if dry_run {
         for command in found {
             write(escape_controls(command))?
             write("\n")?
         }
-        write("would prune ${found.len()}\n")?
+        write("would prune ${found.len()} commands, $picks picks\n")?
     } else {
-        write("pruned ${found.len()}\n")?
+        write("pruned ${found.len()} commands, $picks picks\n")?
     }
 }
 
-priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError } {
+/// The shell's idea of the directory, which keeps symlinked paths as typed.
+priv fn working_directory(given: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if given is .Some(dir) {
+        return dir.clone()
+    }
+    if std.sys.Env.var("PWD") is .Some(dir) && dir.starts_with("/") {
+        return dir
+    }
+    std.sys.Fs.resolve(".")?
+}
+
+priv fn run_suggest(prefix: str, dir: Option<str>, limit: u64, json: bool) needs { std.sys.Host, Accounts } fails { std.sys.IoError, ConfigError, RankError, bsqlite.Error, StoreError } {
+    let off = parse_ranking_off(std.sys.Env.var("HMM_RANKING_OFF") ?? "")?
+    let found: Vec<Suggestion> = []
+    if std.sys.Fs.exists(database_path()?)? {
+        let db = open_history()?
+        defer bsqlite.Database.close(move db)
+        found = suggest(mut db, SuggestRequest {
+            user: user_name(),
+            directory: working_directory(dir)?,
+            prefix: prefix.clone(),
+            limit: limit,
+            now: epoch_now(),
+            session: std.sys.Env.var("HMM_SESSION"),
+            path: std.sys.Env.var("PATH"),
+            off: move off,
+        })?
+    }
+    if json {
+        write(suggestions_json(found))?
+        write("\n")?
+    } else {
+        write(suggestions_text(found))?
+    }
+}
+
+priv fn run_context(dir: Option<str>, json: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let found = project_context(working_directory(dir)?)
+    write(if json { render_context_json(found) } else { render_context_text(found) })?
+}
+
+priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError, RankError } {
     match action {
         .Help { topic } => write(help_text(topic))?,
         .Version => write("hmm $VERSION\n")?,
@@ -223,6 +266,8 @@ priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts } fails { s
         .ImportAtuin { replace, path } => run_import_atuin(replace, path)?,
         .ImportJsonl { path } => run_import_jsonl(path)?,
         .Prune { dry_run } => run_prune(dry_run)?,
+        .Suggest { prefix, dir, limit, json } => run_suggest(prefix, dir, limit, json)?,
+        .Context { dir, json } => run_context(dir, json)?,
     }
     0
 }
@@ -259,6 +304,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             ImportError.UnsupportedVersion { found, supported } => complain("the smcli database has version $found; hmm reads version $supported"),
             ImportError.BadRecord { line, reason } => complain("bad record $line: $reason"),
             PruneError.NotErased => complain("rows are removed, but another process holds the database, so their text can remain in the -wal file; run 'hmm prune' again"),
+            RankError.UnknownSignal { name } => complain("HMM_RANKING_OFF names an unknown signal '$name'"),
             // Only bsqlite.Error remains.
             e => complain("database error: $e"),
         }

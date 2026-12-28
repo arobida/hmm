@@ -31,3 +31,21 @@ test "prune: a dry run lists masked commands and changes nothing; a real run rem
         assert int_at(db.query("select count(*) from sessions")?, 0, 0)? == 1
     }
 }
+
+test "prune: learned picks lose refused commands, queries and paths" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        for (command, query) in [("ls", "list"), ("echo $TOKEN", ""), ("ls", "$TOKEN"), ("private x", "")] {
+            let _ = db.exec_params("insert into command_selections (query, command, kind, directory, selected_at) values (?, ?, 'history', '/x', 1.0)", [bsqlite.OwnedVal.text(query), bsqlite.OwnedVal.text(command)])?
+        }
+        for path in ["a.txt", "$TOKEN.txt"] {
+            let _ = db.exec_params("insert into file_selections (root, path, mode, query, selected_at) values ('/x', ?, 'files', '', 1.0)", [bsqlite.OwnedVal.text(path)])?
+        }
+        let filter = CaptureFilter.new(["^private"], [], true)?
+        assert prune(mut db, filter, filter, true)?.picks == 4
+        assert prune(mut db, filter, filter, false)?.picks == 4
+        assert int_at(db.query("select count(*) from command_selections")?, 0, 0)? == 1
+        assert int_at(db.query("select count(*) from file_selections")?, 0, 0)? == 1
+    }
+}

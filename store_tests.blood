@@ -41,19 +41,19 @@ test "migration runs once" {
         let db = open_store("/data/h.db")?
         defer bsqlite.Database.close(move db)
         db.transaction_immediate({ tx => migrate(mut tx)? })?
-        assert schema_version(mut db)? == 1
+        assert schema_version(mut db)? == 2
         let rows = db.query("select count(*) from sqlite_schema")?
-        assert int_at(rows, 0, 0)? == 5
+        assert int_at(rows, 0, 0)? == 9
     }
 }
 
 test "refuses a newer database" {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
-        write_and_close("/data/h.db", "pragma user_version = 2")?
+        write_and_close("/data/h.db", "pragma user_version = 3")?
         let opened = open_store("/data/h.db") catch {
             StoreError.NewerVersion { found, supported } => {
-                assert found == 2
-                assert supported == 1
+                assert found == 3
+                assert supported == 2
                 return
             },
             _ => ?,
@@ -145,5 +145,29 @@ test "a row without a uuid is readable" {
         let _ = db.exec("insert into sessions values ('s', 'u', 'h', 'zsh')")?
         let _ = db.exec("insert into commands (session, started_at, directory, command, exit_code) values ('s', 1.0, '/', 'ls', 0)")?
         assert query_commands(mut db, Filter {})?[0].uuid == ""
+    }
+}
+
+priv fn version_1(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move old)
+    for sql in SCHEMA_1 {
+        let _ = old.exec(sql)?
+    }
+    let _ = old.exec("insert into sessions values ('s1', 'u', 'h', 'zsh')")?
+    let _ = old.exec("insert into commands (uuid, session, started_at, directory, command, exit_code) values ('a', 's1', 1.0, '/', 'ls', 0)")?
+    let _ = old.exec("pragma user_version = 1")?
+}
+
+test "a version 1 database upgrades in place" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        version_1("/data/h.db")?
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert schema_version(mut db)? == 2
+        assert uuids(mut db, Filter {})? == "a"
+        assert db.query("select * from command_selections")?.is_empty()
+        assert db.query("select * from file_selections")?.is_empty()
     }
 }

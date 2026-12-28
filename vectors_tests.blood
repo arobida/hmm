@@ -1,0 +1,103 @@
+namespace hmm
+
+priv fn texts() -> Vec<str> { ["alpha", "beta", "gamma"] }
+
+priv fn rows_of(hits: [Hit]) -> str {
+    let out: str = ""
+    for h in hits { out.push("${h.row},") }
+    out
+}
+
+priv fn saved_dense() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = Cache.open("/c", "m", false, texts())
+    c.put_dense(0, [2.0, 0.0])
+    c.put_dense(1, [0.0, 1.0])
+    c.put_dense(2, [1.0, 1.0])
+    c.save()?
+}
+
+test "dense cache round trip, normalized, and only missing texts need a row" {
+    provide { std.sys.MemFs } {
+        saved_dense()?
+        let c = Cache.open("/c", "m", false, ["gamma", "delta", "alpha"])
+        assert c.missing().len() == 1
+        assert c.missing()[0] == 1
+        let hits = c.scan_dense([3.0, 0.0])
+        assert rows_of(hits) == "0,2,"
+        assert hits[1].score > 0.999 && hits[1].score < 1.001
+    }
+}
+
+test "another model never reuses rows" {
+    provide { std.sys.MemFs } {
+        saved_dense()?
+        assert Cache.open("/c", "other", false, texts()).missing().len() == 3
+        assert Cache.open("/c", "m", true, texts()).missing().len() == 3
+    }
+}
+
+test "save drops rows that are no longer in use" {
+    provide { std.sys.MemFs } {
+        saved_dense()?
+        Cache.open("/c", "m", false, ["beta"]).save()?
+        let c = Cache.open("/c", "m", false, texts())
+        assert c.missing().len() == 2
+        assert rows_of(c.scan_dense([0.0, 1.0])) == "1,"
+    }
+}
+
+test "truncated and bit-flipped files are ignored and rebuilt" {
+    provide { std.sys.MemFs } {
+        saved_dense()?
+        let good = std.sys.Fs.read("/c/dense-m.vec")?
+        for cut in 0..good.len() {
+            std.sys.Fs.write("/c/dense-m.vec", good.slice(0, cut))?
+            assert Cache.open("/c", "m", false, texts()).missing().len() == 3
+        }
+        for i in 0..good.len() {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ 0x10
+            std.sys.Fs.write("/c/dense-m.vec", bad)?
+            assert Cache.open("/c", "m", false, texts()).missing().len() == 3
+        }
+        saved_dense()?
+        assert Cache.open("/c", "m", false, texts()).missing().is_empty()
+    }
+}
+
+test "sparse cache round trip and scan" {
+    provide { std.sys.MemFs } {
+        let c = Cache.open("/c", "m", true, texts())
+        c.put_sparse(0, [1, 7], [1.0, 2.0])
+        c.put_sparse(1, [], [])
+        c.put_sparse(2, [7], [5.0])
+        c.save()?
+        let again = Cache.open("/c", "m", true, texts())
+        assert again.missing().is_empty()
+        let hits = again.scan_sparse([7, 99], [1.0, 1.0])
+        assert rows_of(hits) == "0,2,"
+        assert hits[0].score == 2.0 && hits[1].score == 5.0
+    }
+}
+
+test "shell queries are literal for flags, paths, pipes and known programs" {
+    let programs: Set<str> = Set.new()
+    programs.insert("git")
+    for q in ["git reset", "ls -la", "cat /etc/hosts", "history | wc", "Makefile", "foo_bar"] {
+        assert query_alpha(q, programs) == 0.3
+    }
+    assert query_alpha("undo last commit.", programs) == 0.7
+    assert query_alpha("git commit with a message", programs) == 0.5
+    assert query_alpha("where is config.toml", programs) == 0.5
+    assert query_alpha("docker", programs) == 0.5
+}
+
+test "fusion weighs the lists and breaks ties by row" {
+    let dense: Vec<Hit> = [Hit { row: 3, score: 0.9 }, Hit { row: 1, score: 0.8 }]
+    let sparse: Vec<Hit> = [Hit { row: 1, score: 4.0 }, Hit { row: 3, score: 3.0 }]
+    assert rows_of(fuse(0.5, dense.clone(), sparse.clone(), 4, 10)) == "1,3,"
+    assert rows_of(fuse(0.3, dense.clone(), sparse.clone(), 4, 10)) == "1,3,"
+    assert rows_of(fuse(0.7, dense.clone(), sparse.clone(), 4, 1)) == "3,"
+    let tied: Vec<Hit> = [Hit { row: 2, score: 1.0 }, Hit { row: 0, score: 1.0 }]
+    assert rows_of(fuse(0.5, [], move tied, 4, 10)) == "0,2,"
+}

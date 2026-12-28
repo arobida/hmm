@@ -164,3 +164,21 @@ test "smcli: refused rows are never written, expansions included" {
         assert import_scalar(mut db, "select count(*) from commands where uuid = 'w'")? == 0
     }
 }
+
+test "smcli: learned picks are imported once, filtered ones never" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        smcli_source("/s.db", "pragma user_version = 9")?
+        import_run("/s.db", [
+            "create table command_selections (id integer primary key, query text not null, command text not null, kind text not null, directory text not null, selected_at real not null)",
+            "create table file_selections (id integer primary key, root text not null, path text not null, mode text not null, query text not null, selected_at real not null, cwd text)",
+            "insert into command_selections values (1, 'l', 'ls', 'history', '/x', 5.0), (2, 's', 'secret pick', 'history', '/x', 6.0)",
+            "insert into file_selections values (1, '/x', 'a.txt', 'files', 'a', 7.0, null)",
+        ])?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = import_smcli(mut db, "/s.db", keep_public)?
+        let _ = import_smcli(mut db, "/s.db", keep_public)?
+        assert import_scalar(mut db, "select count(*) from command_selections")? == 1
+        assert import_scalar(mut db, "select count(*) from file_selections")? == 1
+    }
+}

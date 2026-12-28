@@ -1,0 +1,151 @@
+namespace hmm
+
+priv const DAY: f64 = 86400.0
+
+priv fn runs(commands: Vec<str>, context: RankContext) -> Board {
+    let board = Board {}
+    let query = Query { here: "/here", now: 100.0 }
+    for command in commands {
+        board.add(Run { command: command.clone(), directory: "/else", started_at: 100.0, exit_code: 0 }, query, context)
+    }
+    board
+}
+
+priv fn score(board: Board, key: str) -> f64 {
+    board.scores.lookup(key.clone()) ?? 0.0 - 1.0
+}
+
+priv fn project(manifests: Vec<str>, file: str) -> ProjectContext {
+    ProjectContext {
+        directory: "/r",
+        projects: [Project { root: "/r", kind: "make", manifests: manifests.clone(), scripts: [ProjectScripts { file: file.clone(), names: ["docs", "a;b", "-x"] }] }],
+    }
+}
+
+priv fn commands(p: ProjectContext, up: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in project_candidates(p, up) {
+        out.push(c.command.clone())
+    }
+    out
+}
+
+test "pick similarity" {
+    assert similarity("docker", "docker") == 1.0
+    assert similarity("doc", "docker") == 0.6
+    assert similarity("docker ps", "docker") == 0.25
+    assert similarity("start containers", "start the containers") == 0.5 * (2.0 / 3.0)
+    assert similarity("", "x") == 0.0
+    assert normalize_query("  Git\t  PUSH ") == "git push"
+}
+
+test "picks fade by half every two weeks" {
+    let weights = pick_weights([Pick { query: "g", command: "git", time: 0.0 }], "g", 14.0 * DAY)
+    assert weights.lookup("git") == .Some(0.5)
+}
+
+test "ranking switches parse and an unknown name fails" {
+    let off = parse_ranking_off("path, kind,")?
+    assert off.contains("path") && off.contains("kind") && off.len() == 2
+    assert parse_ranking_off("")?.len() == 0
+    assert try { parse_ranking_off("patch")? } is .Err(_)
+}
+
+test "an aliased key round trips" {
+    let parts = command_parts(command_key("gst", .Some("git \"status\"")))
+    assert parts.command == "gst"
+    assert parts.expanded == .Some("git \"status\"")
+    assert command_parts(command_key("ls", .None)).expanded.is_none()
+}
+
+test "make candidates from the root and a subfolder, with plain names only" {
+    assert commands(project([], "Makefile"), .None) == ["make docs"]
+    assert commands(project([], "Makefile"), .Some("../..")) == ["make -C ../.. docs"]
+}
+
+test "maven and gradle wrappers are reached from a subfolder" {
+    assert commands(project(["pom.xml", "mvnw"], "x"), .None).contains("./mvnw test")
+    assert commands(project(["pom.xml", "mvnw"], "x"), .Some("..")).contains("../mvnw test")
+    assert commands(project(["build.gradle", "gradlew"], "x"), .None).contains("./gradlew build")
+    assert commands(project(["build.gradle", "gradlew"], "x"), .Some("../..")).contains("../../gradlew build")
+}
+
+test "a git operation gives hints" {
+    let p = ProjectContext { directory: "/r", projects: [], repository: .Some(Repository { root: "/r", git_dir: "/r/.git", common_dir: "/r/.git", linked_worktree: false, operation: .Some("merge") }) }
+    assert commands(p, .None) == ["git merge --continue", "git merge --abort"]
+}
+
+test "history commands are boosted by a project file" {
+    let context = RankContext { programs: project_programs(project(["Cargo.toml", "Makefile"], "x")), candidates: [Candidate { command: "make docs", reason: "Makefile target" }] }
+    let alias = command_key("mk test", .Some("make test"))
+    let commands: Vec<str> = ["make -j4 test", "make docs", "ls", "FOO=1 make x", alias.clone()]
+    let board = runs(commands, RankContext {})
+    let plain = score(board, "make -j4 test")
+    board.apply_signals("", Query { here: "/here", now: 100.0 }, context, History {})
+    assert score(board, "make -j4 test") == plain * 1.25
+    assert board.reasons.get_cloned("make -j4 test") == .Some(["Makefile in project"])
+    assert score(board, "FOO=1 make x") == 1.25
+    assert score(board, alias) == 1.25
+    assert score(board, "ls") == 1.0
+    assert score(board, "make docs") == 1.5
+    assert !board.scores.contains("make test")
+    let _ = context.off.insert("script")
+    let off = runs(["make -j4 test"], RankContext {})
+    off.apply_signals("", Query { here: "/here", now: 100.0 }, context, History {})
+    assert score(off, "make -j4 test") == 1.0
+}
+
+test "an unlisted npm run gets no project file boost" {
+    let context = RankContext {}
+    context.programs.insert("npm", "package.json in project")
+    assert project_file_reason(context, "npm run dev").is_some()
+    context.candidates.push(Candidate { command: "npm run docs", reason: "package.json script" })
+    assert project_file_reason(context, "npm run dev").is_none()
+    assert project_file_reason(context, "npm install").is_some()
+}
+
+test "followers and picks multiply, within their caps" {
+    let board = runs(["a", "b", "c"], RankContext {})
+    let history = History { previous: .Some("x"), picks: [Pick { query: "", command: "c", time: 100.0 }, Pick { query: "", command: "c", time: 100.0 }, Pick { query: "", command: "c", time: 100.0 }] }
+    history.followers.insert("a", 3)
+    history.followers.insert("b", 1)
+    board.apply_signals("", Query { here: "/here", now: 100.0 }, RankContext {}, history)
+    assert score(board, "a") == 1.0 + 6.0 * 0.75
+    assert score(board, "b") == 1.0 + 6.0 * 0.25 * (1.0 / 3.0)
+    assert score(board, "c") == 5.0
+    assert board.reasons.get_cloned("a") == .Some(["often follows x"])
+}
+
+test "a hint is lifted above the best score" {
+    let context = RankContext { candidates: [Candidate { command: "git rebase --continue", hint: true, reason: "rebase in progress" }] }
+    let board = runs(["a", "a", "a"], RankContext {})
+    board.apply_signals("", Query { here: "/here", now: 100.0 }, context, History {})
+    assert board.ranked(1, context)[0].key == "git rebase --continue"
+}
+
+test "shell evidence only raises, and switches off" {
+    let available: Set<str> = Set.new()
+    let _ = available.insert("rg x")
+    let board = runs(["ag x", "rg x"], RankContext {})
+    board.apply_shell_evidence(RankContext {}, available, available)
+    assert board.ranked(2, RankContext {})[0].key == "rg x"
+    assert board.ranked(2, RankContext {})[0].why == ["program found in PATH", "input file exists"]
+    assert score(board, "ag x") == 1.0
+    let off = RankContext { off: parse_ranking_off("path,files")? }
+    let other = runs(["ag x", "rg x"], RankContext {})
+    other.apply_shell_evidence(off, available, available)
+    assert score(other, "rg x") == 1.0
+}
+
+test "exit status demotes a failure but not an answer or an interrupt" {
+    let board = Board {}
+    let query = Query { here: "/here", now: 100.0 }
+    let cases: Vec<(str, i64)> = [("make", 2), ("grep x", 1), ("sleep 9", 130), ("yes", 141)]
+    for (command, code) in cases {
+        board.add(Run { command: command.clone(), directory: "/else", started_at: 200.0, exit_code: code }, query, RankContext {})
+    }
+    assert score(board, "make") == 0.25
+    assert score(board, "grep x") == 1.0
+    assert score(board, "sleep 9") == 1.0
+    assert score(board, "yes") == 1.0
+}

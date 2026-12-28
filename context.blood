@@ -1,0 +1,1042 @@
+namespace hmm
+
+/// What a directory is part of: its Git repository and worktree, and the projects around it (port of
+/// smcli's context.rs). Repository files are untrusted: they are only stat'ed and read, never executed.
+pub struct ProjectContext {
+    pub directory: str
+    pub repository: Option<Repository> = .None
+    pub projects: Vec<Project>
+    pub repo_relative: Option<str> = .None
+    pub project_relative: Option<str> = .None
+    pub status: Option<GitStatus> = .None
+}
+
+pub struct Repository {
+    pub root: str
+    pub git_dir: str
+    pub common_dir: str
+    pub linked_worktree: bool
+    pub branch: Option<str> = .None
+    pub head: Option<str> = .None
+    pub operation: Option<str> = .None
+}
+
+pub struct Project {
+    pub root: str
+    pub kind: str
+    pub manifests: Vec<str>
+    pub name: Option<str> = .None
+    pub package_manager: Option<str> = .None
+    /// Sorted by manifest file name.
+    pub scripts: Vec<ProjectScripts>
+}
+
+pub struct ProjectScripts {
+    pub file: str
+    pub names: Vec<str>
+}
+
+pub struct GitStatus {
+    pub oid: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub upstream: Option<str> = .None
+    pub ahead: i64 = 0
+    pub behind: i64 = 0
+    pub staged: u64 = 0
+    pub unstaged: u64 = 0
+    pub untracked: u64 = 0
+    pub conflicted: u64 = 0
+    /// Seconds since the Unix epoch.
+    pub fetched_at: f64
+}
+
+const CONTEXT_MAX_LEVELS: u64 = 64
+const CONTEXT_MANIFEST_BYTES: u64 = 1048576
+const CONTEXT_GIT_FILE_BYTES: u64 = 4096
+const CONTEXT_MAX_NAMES: u64 = 200
+const CONTEXT_GIT_TIMEOUT_NS: u64 = 2000000000
+
+priv struct ContextManifestRule {
+    files: Vec<str>
+    kind: str
+}
+
+priv fn context_manifest_rule(files: Vec<str>, kind: str) -> ContextManifestRule {
+    ContextManifestRule { files: files.clone(), kind: kind.clone() }
+}
+
+/// Languages first, then task runners and containers, so a language decides the kind when there is one.
+priv fn context_manifest_rules() -> Vec<ContextManifestRule> {
+    [
+        context_manifest_rule(["Package.swift"], "swift"),
+        context_manifest_rule(["package.json"], "node"),
+        context_manifest_rule(["deno.json", "deno.jsonc"], "deno"),
+        context_manifest_rule(["Cargo.toml"], "rust"),
+        context_manifest_rule(["pyproject.toml"], "python"),
+        context_manifest_rule(["go.mod"], "go"),
+        context_manifest_rule(["Gemfile"], "ruby"),
+        context_manifest_rule(["composer.json"], "php"),
+        context_manifest_rule(["pom.xml"], "maven"),
+        context_manifest_rule(["build.gradle.kts", "build.gradle"], "gradle"),
+        context_manifest_rule(["mix.exs"], "elixir"),
+        context_manifest_rule(["pubspec.yaml"], "dart"),
+        context_manifest_rule(["CMakeLists.txt"], "cmake"),
+        context_manifest_rule(["Makefile", "makefile", "GNUmakefile"], "make"),
+        context_manifest_rule(["justfile", "Justfile", ".justfile"], "just"),
+        context_manifest_rule(["Taskfile.yml", "Taskfile.yaml"], "task"),
+        context_manifest_rule(["Rakefile"], "rake"),
+        context_manifest_rule(["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"], "compose"),
+        context_manifest_rule(["Dockerfile"], "docker"),
+    ]
+}
+
+/// The project kind a manifest file name stands for.
+pub fn manifest_kind(file: str) -> Option<str> {
+    let rules = context_manifest_rules()
+    for i in 0..rules.len() {
+        if rules[i].files.contains(file) {
+            return .Some(rules[i].kind.clone())
+        }
+    }
+    .None
+}
+
+// ---- files ----
+
+/// Follows symlinks. A FIFO or device is not regular, so it is never opened.
+priv fn context_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError {} => return false }
+    info.kind == std.sys.FileKind.File
+}
+
+priv fn context_is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError {} => return false }
+    info.kind == std.sys.FileKind.Dir
+}
+
+priv fn context_entry_exists(path: str) -> bool needs { std.sys.Fs } {
+    let _info = std.sys.Fs.stat(path) catch { std.sys.IoError {} => return false }
+    true
+}
+
+priv fn context_real_or_same(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError {} => path.clone() }
+}
+
+priv fn context_read_prefix(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Non-blocking: the file can turn into a FIFO after the regular-file check.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let want = if size < limit { size } else { limit }
+    let data = std.bytes.Bytes.new()
+    while data.len() < want {
+        if std.sys.Fs.read_at(fd, data.len(), want - data.len(), mut data)? == 0 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(data.view_of()).trim()
+}
+
+/// The first `limit` bytes of a regular file, lossily decoded and trimmed.
+priv fn context_read_small(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if !context_is_regular_file(path) {
+        return .None
+    }
+    let text = context_read_prefix(path, limit) catch { std.sys.IoError {} => return .None }
+    .Some(text)
+}
+
+priv fn context_parent_dir(path: str) -> str {
+    let up = std.path.parent(path) catch { NotFound {} => return path.clone() }
+    if up.is_empty() { path.clone() } else { up }
+}
+
+priv fn context_absolute_from(base: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { "$base/$path" }
+}
+
+priv fn context_relative_to(path: str, root: str) -> str {
+    if path == root {
+        return "."
+    }
+    std.text.strip_prefix(path, "$root/") catch { NotFound {} => path.clone() }
+}
+
+// ---- repository ----
+
+/// Git's rules: `.git` is a directory, or a file `gitdir: <path>` (linked worktrees, submodules); a linked
+/// worktree's Git directory names the shared one in `commondir`.
+priv fn context_repository_at(directory: str) -> Option<Repository> needs { std.sys.Fs } {
+    let dot_git = "$directory/.git"
+    let info = std.sys.Fs.stat(dot_git) catch { std.sys.IoError {} => return .None }
+    let pointed = dot_git.clone()
+    if info.kind != std.sys.FileKind.Dir {
+        let .Some(text) = context_read_small(dot_git, CONTEXT_GIT_FILE_BYTES) else {
+            return .None
+        }
+        let target = std.text.strip_prefix(text, "gitdir:") catch { NotFound {} => return .None }
+        pointed = context_absolute_from(directory, target.trim())
+    }
+    if !context_is_directory(pointed) {
+        return .None
+    }
+    let git_dir = context_real_or_same(pointed)
+    let .Some(head) = context_read_small("$git_dir/HEAD", CONTEXT_GIT_FILE_BYTES) else {
+        return .None
+    }
+    let common_dir = git_dir.clone()
+    let common = context_read_small("$git_dir/commondir", CONTEXT_GIT_FILE_BYTES) ?? ""
+    if !common.is_empty() {
+        let shared = context_absolute_from(git_dir, common)
+        if context_entry_exists(shared) {
+            common_dir = context_real_or_same(shared)
+        }
+    }
+    let repository = Repository {
+        root: context_real_or_same(directory),
+        git_dir: git_dir.clone(),
+        common_dir: common_dir.clone(),
+        linked_worktree: git_dir != common_dir,
+    }
+    if head.starts_with("ref:") {
+        let reference = head[4..head.len()].trim()
+        repository.branch = .Some(std.text.strip_prefix(reference, "refs/heads/") catch { NotFound {} => reference.clone() })
+    } else {
+        let cut = if head.len() < 7 { head.len() } else { head.floor_char_boundary(7) }
+        repository.head = .Some(head[0..cut].clone())
+    }
+    let markers = [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply/rebasing", "rebase"),
+        ("rebase-apply", "am"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    for i in 0..markers.len() {
+        if context_entry_exists("$git_dir/${markers[i].0}") {
+            repository.operation = .Some(markers[i].1.clone())
+            break
+        }
+    }
+    .Some(repository)
+}
+
+/// The Git worktree root above `directory`, without reading manifests.
+pub fn repository_root(directory: str) -> Option<str> needs { std.sys.Fs } {
+    let current = context_real_or_same(directory)
+    for _ in 0..CONTEXT_MAX_LEVELS {
+        if context_repository_at(current) is .Some(repository) {
+            return .Some(repository.root.clone())
+        }
+        let up = context_parent_dir(current)
+        if up == current {
+            break
+        }
+        current = up
+    }
+    .None
+}
+
+/// The kind of the nearest project at or above `directory` without reading any manifest; projects above
+/// the Git repository root do not count.
+pub fn directory_kind(directory: str) -> Option<str> needs { std.sys.Fs } {
+    if !context_is_directory(directory) {
+        return .None
+    }
+    let rules = context_manifest_rules()
+    let current = context_real_or_same(directory)
+    for _ in 0..CONTEXT_MAX_LEVELS {
+        for r in 0..rules.len() {
+            for f in 0..rules[r].files.len() {
+                if context_is_regular_file("$current/${rules[r].files[f]}") {
+                    return .Some(rules[r].kind.clone())
+                }
+            }
+        }
+        let up = context_parent_dir(current)
+        if up == current || context_repository_at(current).is_some() {
+            break
+        }
+        current = up
+    }
+    .None
+}
+
+// ---- discovery ----
+
+/// Repository and projects; `status` stays unset and Git is not run.
+pub fn discover_context(directory: str) -> ProjectContext needs { std.sys.Fs } {
+    let context = ProjectContext { directory: directory.clone(), projects: [] }
+    let start = context_real_or_same(directory)
+    let visited: Vec<str> = []
+    let current = start.clone()
+    for _ in 0..CONTEXT_MAX_LEVELS {
+        visited.push(current.clone())
+        if context_repository_at(current) is .Some(repository) {
+            context.repo_relative = .Some(context_relative_to(start, repository.root))
+            context.repository = .Some(move repository)
+            break
+        }
+        let up = context_parent_dir(current)
+        if up == current {
+            break
+        }
+        current = up
+    }
+    for i in 0..visited.len() {
+        if context_project_at(visited[i]) is .Some(project) {
+            if context.projects.is_empty() {
+                context.project_relative = .Some(context_relative_to(start, project.root))
+            }
+            context.projects.push(move project)
+            // Outside a repository there is no boundary to stop at, so only the nearest counts.
+            if context.repository.is_none() {
+                break
+            }
+        }
+    }
+    context
+}
+
+priv fn context_project_at(directory: str) -> Option<Project> needs { std.sys.Fs } {
+    let rules = context_manifest_rules()
+    let files: Vec<str> = []
+    let kinds: Vec<str> = []
+    for r in 0..rules.len() {
+        for f in 0..rules[r].files.len() {
+            if context_is_regular_file("$directory/${rules[r].files[f]}") {
+                files.push(rules[r].files[f].clone())
+                kinds.push(rules[r].kind.clone())
+                break
+            }
+        }
+    }
+    if files.is_empty() {
+        return .None
+    }
+    let project = Project { root: directory.clone(), kind: kinds[0].clone(), manifests: [], scripts: [] }
+    for i in 0..files.len() {
+        let text = context_read_small("$directory/${files[i]}", CONTEXT_MANIFEST_BYTES) ?? ""
+        let names = context_manifest_names(kinds[i], text, directory, mut project)
+        if !names.is_empty() {
+            if names.len() > CONTEXT_MAX_NAMES {
+                names = names.slice(0, CONTEXT_MAX_NAMES)
+            }
+            project.scripts.push(ProjectScripts { file: files[i].clone(), names: names })
+        }
+        project.manifests.push(files[i].clone())
+    }
+    project.scripts.sort_by(|a: ProjectScripts, b: ProjectScripts| a.file.cmp(b.file))
+    // Wrappers pin the build tool's version, so commands use them when present.
+    let wrappers = ["gradlew", "mvnw"]
+    for i in 0..wrappers.len() {
+        if context_is_regular_file("$directory/${wrappers[i]}") {
+            project.manifests.push(wrappers[i].clone())
+        }
+    }
+    if project.package_manager.is_none() {
+        project.package_manager = match project.kind {
+            "swift" => .Some("swiftpm"),
+            "rust" => .Some("cargo"),
+            "go" => .Some("go"),
+            "make" => .Some("make"),
+            "ruby" => .Some("bundler"),
+            "php" => .Some("composer"),
+            "elixir" => .Some("mix"),
+            "deno" => .Some("deno"),
+            _ => .None,
+        }
+    }
+    .Some(project)
+}
+
+/// The scripts or targets one manifest names; also fills the project's name and package manager.
+priv fn context_manifest_names(kind: str, text: str, directory: str, mut project: Project) -> Vec<str> needs { std.sys.Fs } {
+    match kind {
+        // shortcut: literal name: "..." on target-like constructors only, use a structured reader for computed names.
+        "swift" => context_regex_names("\\.(?:executableTarget|target|testTarget|plugin|macro)\\(\\s*name:\\s*\"([^\"]+)\"", text),
+        "node" => context_node_scripts(text, directory, mut project),
+        "rust" => context_cargo_targets(text, mut project),
+        "python" => context_python_scripts(text, directory, mut project),
+        "go" => {
+            context_go_module(text, mut project)
+            []
+        },
+        "deno" => context_json_keys(text, "tasks"),
+        "php" => context_json_keys(text, "scripts"),
+        "make" => context_make_targets(text),
+        "just" => context_just_recipes(text),
+        "task" => context_taskfile_tasks(text),
+        "rake" => context_regex_names("(?m)^\\s*task\\s+:?[\"']?([A-Za-z0-9_:-]+)", text),
+        _ => [],
+    }
+}
+
+priv fn context_regex_names(pattern: str, text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { regex.Refused {} => return names }
+    let found = matcher.captures_all(text)
+    let seen: Set<str> = Set.new()
+    for i in 0..found.len() {
+        if found[i].text(text, 1) is .Some(name) {
+            if seen.insert(name.clone()) {
+                names.push(name.clone())
+            }
+        }
+    }
+    names
+}
+
+// ---- JSON manifests ----
+
+/// True when `text` is exactly one well-formed JSON object.
+priv fn context_is_json_object(text: str) -> bool {
+    if !text.starts_with("{") {
+        return false
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    try { cursor.skip_value()? } catch { std.json.Bad {} => return false }
+    cursor.at_end()
+}
+
+/// The raw text of the last value of `key` (serde keeps the last duplicate).
+priv fn context_json_member(text: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    try {
+        while cursor.next_field()? is .Some(field) {
+            if field.key_str()? == key {
+                found = .Some(std.text.from_utf8_lossy(field.value.raw()?))
+            }
+        }
+    } catch { std.json.Bad {} => return .None }
+    found
+}
+
+priv fn context_json_string(text: str, key: str) -> Option<str> {
+    let .Some(raw) = context_json_member(text, key) else {
+        return .None
+    }
+    let value = std.json.Cursor.new(std.bytes.of_str(raw)).as_str() catch { std.json.Bad {} => return .None }
+    .Some(value)
+}
+
+/// The sorted, unique keys of the object under `key`.
+priv fn context_json_keys(text: str, key: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    if !context_is_json_object(text) {
+        return keys
+    }
+    let .Some(raw) = context_json_member(text, key) else {
+        return keys
+    }
+    if !raw.starts_with("{") {
+        return keys
+    }
+    let seen: Set<str> = Set.new()
+    let cursor = std.json.Cursor.new(std.bytes.of_str(raw))
+    try {
+        while cursor.next_field()? is .Some(field) {
+            let name = field.key_str()?
+            if seen.insert(name.clone()) {
+                keys.push(name)
+            }
+        }
+    } catch { std.json.Bad {} => return [] }
+    keys.sort()
+    keys
+}
+
+/// The only package.json managers that commands are built for; the field is repository-controlled text.
+priv fn context_node_scripts(text: str, directory: str, mut project: Project) -> Vec<str> needs { std.sys.Fs } {
+    let field = ""
+    if context_is_json_object(text) {
+        project.name = context_json_string(text, "name")
+        field = context_json_string(text, "packageManager") ?? ""
+        field = field.split("@")[0].clone()
+    }
+    let managers: Vec<str> = ["npm", "pnpm", "yarn", "bun"]
+    if managers.contains(field) {
+        project.package_manager = .Some(field)
+    } else {
+        let locks: Vec<(str, str)> = [
+            ("pnpm-lock.yaml", "pnpm"),
+            ("yarn.lock", "yarn"),
+            ("bun.lock", "bun"),
+            ("bun.lockb", "bun"),
+            ("package-lock.json", "npm"),
+        ]
+        project.package_manager = .Some(context_first_lock(directory, locks) ?? "npm")
+    }
+    context_json_keys(text, "scripts")
+}
+
+priv fn context_first_lock(directory: str, locks: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..locks.len() {
+        if context_is_regular_file("$directory/${locks[i].0}") {
+            return .Some(locks[i].1.clone())
+        }
+    }
+    .None
+}
+
+// ---- TOML and line-based manifests ----
+
+priv fn context_trim_quotes(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && (s.byte(lo) == 34 || s.byte(lo) == 39) {
+        lo += 1
+    }
+    while hi > lo && (s.byte(hi - 1) == 34 || s.byte(hi - 1) == 39) {
+        hi -= 1
+    }
+    s[lo..hi].clone()
+}
+
+priv fn context_toml_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            out.push(line)
+        }
+    }
+    out
+}
+
+priv struct ContextTomlPair {
+    key: str
+    value: str
+}
+
+/// `key = "value"`; with `any_value`, a key with any value (script tables map names to entry points).
+priv fn context_toml_pair(line: str, any_value: bool) -> Option<ContextTomlPair> {
+    let equals = line.find("=") catch { NotFound {} => return .None }
+    let key = context_trim_quotes(line[0..equals].trim())
+    let value = line[equals + 1..line.len()].trim()
+    if value.starts_with("\"") {
+        let end = value.find_from("\"", 1) catch { NotFound {} => 0 }
+        if end > 0 {
+            return .Some(ContextTomlPair { key: key, value: value[1..end].clone() })
+        }
+    }
+    if any_value { .Some(ContextTomlPair { key: key, value: value }) } else { .None }
+}
+
+priv fn context_cargo_targets(text: str, mut project: Project) -> Vec<str> {
+    let names: Vec<str> = []
+    let section = ""
+    let lines = context_toml_lines(text)
+    for i in 0..lines.len() {
+        if lines[i].starts_with("[") {
+            section = lines[i].clone()
+            continue
+        }
+        let .Some(pair) = context_toml_pair(lines[i], false) else {
+            continue
+        }
+        if pair.key != "name" {
+            continue
+        }
+        if section == "[package]" {
+            project.name = .Some(pair.value.clone())
+        } else if section == "[[bin]]" {
+            names.push(pair.value.clone())
+        }
+    }
+    project.package_manager = .Some("cargo")
+    names
+}
+
+priv fn context_python_scripts(text: str, directory: str, mut project: Project) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let section = ""
+    let poetry = false
+    let uv = false
+    let lines = context_toml_lines(text)
+    for i in 0..lines.len() {
+        if lines[i].starts_with("[") {
+            section = lines[i].clone()
+            poetry = poetry || section.starts_with("[tool.poetry")
+            uv = uv || section.starts_with("[tool.uv")
+            continue
+        }
+        let .Some(pair) = context_toml_pair(lines[i], true) else {
+            continue
+        }
+        if section == "[project]" && pair.key == "name" {
+            project.name = .Some(pair.value.clone())
+        }
+        if section == "[project.scripts]" || section == "[tool.poetry.scripts]" {
+            names.push(pair.key.clone())
+        }
+    }
+    let locks: Vec<(str, str)> = [
+        ("uv.lock", "uv"),
+        ("poetry.lock", "poetry"),
+        ("Pipfile.lock", "pipenv"),
+        ("pdm.lock", "pdm"),
+    ]
+    let tool = if uv { "uv" } else if poetry { "poetry" } else { "pip" }
+    project.package_manager = .Some(context_first_lock(directory, locks) ?? tool)
+    names
+}
+
+priv fn context_go_module(text: str, mut project: Project) {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("module ") {
+            project.name = .Some(lines[i][7..lines[i].len()].trim())
+            return
+        }
+    }
+}
+
+priv fn context_is_word_start(line: str) -> bool {
+    let c = std.text.decode_char(line, 0).c
+    std.text.is_alphabetic(c) || line.starts_with("_") || line.starts_with("@")
+}
+
+/// Recipe names: `name args:` at the start of a line (`@name:` is a quiet recipe), not `x := y` or a setting.
+priv fn context_just_recipes(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() || !context_is_word_start(line) || line.contains(":=") {
+            continue
+        }
+        let colon = line.find(":") catch { NotFound {} => continue }
+        let head = line[0..colon].clone()
+        while head.starts_with("@") {
+            head = head[1..head.len()].clone()
+        }
+        let words = head.split(" ")
+        for w in 0..words.len() {
+            if words[w].is_empty() {
+                continue
+            }
+            let settings: Vec<str> = ["set", "alias", "import", "mod", "export"]
+            if !settings.contains(words[w]) {
+                names.push(words[w].clone())
+            }
+            break
+        }
+    }
+    names
+}
+
+/// Keys one level under the top-level `tasks:` of a Taskfile, read by indentation rather than a YAML parser.
+priv fn context_taskfile_tasks(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let in_tasks = false
+    let indent: u64 = 0
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() {
+            continue
+        }
+        let depth: u64 = 0
+        while depth < line.len() && line.byte(depth) == 32 {
+            depth += 1
+        }
+        if depth == 0 {
+            in_tasks = line.starts_with("tasks:")
+            continue
+        }
+        if !in_tasks || !line.ends_with(":") || line.contains("#") {
+            continue
+        }
+        if indent == 0 {
+            indent = depth
+        }
+        if indent == depth {
+            let name = line.trim()
+            names.push(context_trim_quotes(name[0..name.len() - 1].trim()))
+        }
+    }
+    names
+}
+
+priv fn context_is_target_word(word: str) -> bool {
+    let at: u64 = 0
+    while at < word.len() {
+        let d = std.text.decode_char(word, at)
+        let b = word.byte(at)
+        if !(std.text.is_alphanumeric(d.c) || b == 95 || b == 45 || b == 46 || b == 47) {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+/// Rule targets by simple parsing: `name:` at the start of a line, not an assignment, pattern or special target.
+priv fn context_make_targets(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() || line.starts_with("\t") || line.starts_with("#") || line.starts_with(".") || line.starts_with(" ") {
+            continue
+        }
+        let colon = line.find(":") catch { NotFound {} => continue }
+        let after = line[colon + 1..line.len()].clone()
+        if after.starts_with("=") || after.starts_with(":=") {
+            continue
+        }
+        let words = line[0..colon].clone().split(" ")
+        for w in 0..words.len() {
+            if !words[w].is_empty() && context_is_target_word(words[w]) && seen.insert(words[w].clone()) {
+                names.push(words[w].clone())
+            }
+        }
+    }
+    names
+}
+
+// ---- Git status ----
+
+priv fn context_count_after_sign(s: str) -> i64 {
+    if s.len() < 2 {
+        return 0
+    }
+    std.num.parse_i64(s[1..s.len()]) catch { std.Malformed {} => 0, std.Overflow {} => 0 }
+}
+
+/// Parses `git status --porcelain=v2 --branch`. `1`/`2` entries are changed (`XY` is index then work tree,
+/// `.` for none), `u` unmerged, `?` untracked.
+pub fn parse_git_status(output: str, fetched_at: f64) -> GitStatus {
+    let status = GitStatus { fetched_at: fetched_at }
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("# ") {
+            let words = line.split(" ")
+            if words.len() < 3 {
+                continue
+            }
+            let value = words[2].clone()
+            match words[1] {
+                "branch.oid" => {
+                    status.oid = if value == "(initial)" { .None } else { .Some(value) }
+                },
+                "branch.head" => {
+                    status.branch = if value == "(detached)" { .None } else { .Some(value) }
+                },
+                "branch.upstream" => {
+                    status.upstream = .Some(value)
+                },
+                "branch.ab" => {
+                    if words.len() == 4 {
+                        status.ahead = context_count_after_sign(words[2])
+                        status.behind = context_count_after_sign(words[3])
+                    }
+                },
+                _ => {},
+            }
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            if line.len() < 4 || (line.len() > 4 && line.byte(4) != 32) || line.byte(2) >= 128 || line.byte(3) >= 128 {
+                continue
+            }
+            if line.byte(2) != 46 {
+                status.staged += 1
+            }
+            if line.byte(3) != 46 {
+                status.unstaged += 1
+            }
+        } else if line.starts_with("u ") {
+            status.conflicted += 1
+        } else if line.starts_with("? ") {
+            status.untracked += 1
+        }
+    }
+    status
+}
+
+/// Git without a shell, optional locks or inherited `GIT_*`; .None on failure or timeout.
+priv fn context_run_git(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    for i in 0..vars.len() {
+        if !vars[i].0.starts_with("GIT_") && vars[i].0 != "LC_ALL" {
+            env.push("${vars[i].0}=${vars[i].1}")
+        }
+    }
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    // A partial clone must not lazy-fetch from status: that can run a repo-configured program.
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("LC_ALL=C")
+    let argv: Vec<str> = ["git", "--no-pager"]
+    for i in 0..args.len() {
+        argv.push(args[i].clone())
+    }
+    let command = std.sys.command("/usr/bin/env")
+    command.args = argv
+    command.env = .Some(env)
+    command.stdout = .Capture
+    command.stderr = .Null
+    command.timeout_ns = CONTEXT_GIT_TIMEOUT_NS
+    let output = std.sys.Process.run_status(command) catch { std.sys.IoError {} => return .None }
+    if output.timed_out {
+        return .None
+    }
+    match output.status {
+        .Code { code } => if code == 0 { .Some(output.stdout.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Status can run repository-configured programs, so fsmonitor, hooks and submodules are off, and a
+/// repository with local or worktree `filter.*` config (clean/smudge programs) is skipped.
+pub fn read_git_status(root: str) -> Option<GitStatus> needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let .Some(config) = context_run_git(["-C", root.clone(), "config", "--show-scope", "--includes", "--list"]) else {
+        return .None
+    }
+    let lines = config.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("local\tfilter.") || lines[i].starts_with("worktree\tfilter.") {
+            return .None
+        }
+    }
+    let args: Vec<str> = [
+        "-C",
+        root.clone(),
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ignore-submodules=all",
+    ]
+    let .Some(output) = context_run_git(args) else {
+        return .None
+    }
+    let now = std.sys.Clock.wall().ns.to_f64() / 1000000000.0
+    .Some(parse_git_status(output, now))
+}
+
+/// `discover_context` plus the Git status of the repository, if Git can give one.
+pub fn project_context(directory: str) -> ProjectContext needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let context = discover_context(directory)
+    let root = ""
+    if context.repository is .Some(repository) {
+        root = repository.root.clone()
+    }
+    if !root.is_empty() {
+        context.status = read_git_status(root)
+    }
+    context
+}
+
+// ---- rendering ----
+
+/// Repository text must not send control sequences to the terminal.
+priv fn context_printable(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        let b = s.byte(at)
+        // C0, DEL and C1 (UTF-8 C2 80..9F).
+        if b < 32 || b == 127 || (b == 194 && s.byte(at + 1) < 160) {
+            out.push_str("?")
+        } else {
+            out.push_str(s[at..next])
+        }
+        at = next
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The text of `smcli context`, one trailing newline included.
+pub fn render_context_text(c: ProjectContext) -> str {
+    let out: Vec<str> = ["directory  ${context_printable(c.directory)}"]
+    if c.repository is .Some(r) {
+        let linked = if r.linked_worktree { " (linked worktree of ${context_printable(r.common_dir)})" } else { "" }
+        out.push("repo       ${context_printable(r.root)}$linked")
+        let branch = ""
+        if r.branch is .Some(b) {
+            branch = context_printable(b)
+        } else {
+            let head = "?"
+            if r.head is .Some(h) {
+                head = context_printable(h)
+            }
+            branch = "detached at $head"
+        }
+        if r.operation is .Some(o) {
+            branch.push("  [$o in progress]")
+        }
+        out.push("branch     $branch")
+        if c.status is .Some(s) {
+            let parts: Vec<str> = []
+            if s.staged > 0 {
+                parts.push("${s.staged} staged")
+            }
+            if s.unstaged > 0 {
+                parts.push("${s.unstaged} unstaged")
+            }
+            if s.untracked > 0 {
+                parts.push("${s.untracked} untracked")
+            }
+            if s.conflicted > 0 {
+                parts.push("${s.conflicted} conflicted")
+            }
+            if parts.is_empty() {
+                parts.push("clean")
+            }
+            if s.ahead > 0 || s.behind > 0 {
+                parts.push("ahead ${s.ahead}, behind ${s.behind}")
+            }
+            out.push("status     ${std.text.join(parts, ", ")}")
+        } else {
+            out.push("status     unavailable")
+        }
+        let inside = "."
+        if c.repo_relative is .Some(rel) {
+            inside = context_printable(rel)
+        }
+        out.push("in repo    $inside")
+    } else {
+        out.push("repo       none")
+    }
+    for i in 0..c.projects.len() {
+        let manager = ""
+        if c.projects[i].package_manager is .Some(m) {
+            manager = ", ${context_printable(m)}"
+        }
+        let name = ""
+        if c.projects[i].name is .Some(n) {
+            name = " \"${context_printable(n)}\""
+        }
+        out.push("project    ${context_printable(c.projects[i].root)} (${c.projects[i].kind}$manager)$name")
+        for s in 0..c.projects[i].scripts.len() {
+            let total = c.projects[i].scripts[s].names.len()
+            let shown: Vec<str> = []
+            let limit = if total < 12 { total } else { 12 }
+            for n in 0..limit {
+                shown.push(context_printable(c.projects[i].scripts[s].names[n]))
+            }
+            let more = if total > 12 { " ..." } else { "" }
+            out.push("           ${c.projects[i].scripts[s].file}: ${std.text.join(shown, " ")}$more")
+        }
+    }
+    if c.project_relative is .Some(rel) {
+        out.push("in project ${context_printable(rel)}")
+    }
+    out.push("")
+    std.text.join(out, "\n")
+}
+
+priv fn context_put_string(mut out: std.bytes.Bytes, key: str, value: str) {
+    std.json.push_str(mut out, key)
+    out.push_str(":")
+    std.json.push_str(mut out, value)
+    out.push_str(",")
+}
+
+priv fn context_put_optional(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    if value is .Some(v) {
+        context_put_string(mut out, key, v)
+    }
+}
+
+priv fn context_put_raw(mut out: std.bytes.Bytes, key: str, value: str) {
+    std.json.push_str(mut out, key)
+    out.push_str(":")
+    out.push_str(value)
+    out.push_str(",")
+}
+
+priv fn context_json_strings(values: Vec<str>) -> str {
+    std.json.encode(values)
+}
+
+/// Drops the trailing comma and closes an object or array.
+priv fn context_closed(move out: std.bytes.Bytes, end: str) -> str {
+    let text = std.text.from_utf8_lossy(out.view_of())
+    let body = std.text.strip_suffix(text, ",") catch { NotFound {} => text.clone() }
+    "$body$end"
+}
+
+priv fn context_repository_json(r: Repository) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    context_put_string(mut out, "root", r.root)
+    context_put_string(mut out, "gitDir", r.git_dir)
+    context_put_string(mut out, "commonDir", r.common_dir)
+    context_put_raw(mut out, "linkedWorktree", "${r.linked_worktree}")
+    context_put_optional(mut out, "branch", r.branch)
+    context_put_optional(mut out, "head", r.head)
+    context_put_optional(mut out, "operation", r.operation)
+    context_closed(move out, "}")
+}
+
+priv fn context_project_json(p: Project) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    context_put_string(mut out, "root", p.root)
+    context_put_string(mut out, "kind", p.kind)
+    context_put_raw(mut out, "manifests", context_json_strings(p.manifests))
+    context_put_optional(mut out, "name", p.name)
+    context_put_optional(mut out, "packageManager", p.package_manager)
+    let scripts = std.bytes.Bytes.new()
+    scripts.push_str("{")
+    for i in 0..p.scripts.len() {
+        context_put_raw(mut scripts, p.scripts[i].file, context_json_strings(p.scripts[i].names))
+    }
+    context_put_raw(mut out, "scripts", context_closed(move scripts, "}"))
+    context_closed(move out, "}")
+}
+
+priv fn context_status_json(s: GitStatus) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    context_put_optional(mut out, "oid", s.oid)
+    context_put_optional(mut out, "branch", s.branch)
+    context_put_optional(mut out, "upstream", s.upstream)
+    context_put_raw(mut out, "ahead", "${s.ahead}")
+    context_put_raw(mut out, "behind", "${s.behind}")
+    context_put_raw(mut out, "staged", "${s.staged}")
+    context_put_raw(mut out, "unstaged", "${s.unstaged}")
+    context_put_raw(mut out, "untracked", "${s.untracked}")
+    context_put_raw(mut out, "conflicted", "${s.conflicted}")
+    context_put_raw(mut out, "fetchedAt", "${s.fetched_at}")
+    context_closed(move out, "}")
+}
+
+/// The JSON of `smcli context --json`, one trailing newline included.
+pub fn render_context_json(c: ProjectContext) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    context_put_string(mut out, "directory", c.directory)
+    if c.repository is .Some(r) {
+        context_put_raw(mut out, "repository", context_repository_json(r))
+    }
+    let projects: Vec<str> = []
+    for i in 0..c.projects.len() {
+        projects.push(context_project_json(c.projects[i]))
+    }
+    context_put_raw(mut out, "projects", "[${std.text.join(projects, ",")}]")
+    context_put_optional(mut out, "repoRelative", c.repo_relative)
+    context_put_optional(mut out, "projectRelative", c.project_relative)
+    if c.status is .Some(s) {
+        context_put_raw(mut out, "status", context_status_json(s))
+    }
+    context_put_raw(mut out, "statusPending", "false")
+    let compact = context_closed(move out, "}")
+    let pretty = std.json.format_pretty(compact) catch { std.json.Bad {} => compact.clone() }
+    "$pretty\n"
+}

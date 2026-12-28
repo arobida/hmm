@@ -167,6 +167,16 @@ Bash needs the most care: it has three hook modes (bash-preexec, PS0 and the DEB
 | 2.5 Signals: project, transition, selection, script, hint, path, files, alias | Each signal can be switched off, and has a test |
 | 2.6 `suggest` | The scenarios in `shell-context-signals` pass |
 
+#### Phase 2 results so far
+
+- Done: 2.1, 2.3, 2.4, 2.5, 2.6, and 3.1 from phase 3. Open: 2.2 (`search`).
+- The parser gives the same result as smcli for 22,838 real commands. The context output matches smcli in ten test repositories.
+- `suggest` agrees with smcli on 150 of 150 cases with the `path` and `files` signals off. With them on, 147 of 150 first results agree, because smcli uses those signals only in its service.
+- `suggest` takes 16.6 ms with a prefix and 26.6 ms without at 10,000 rows (smcli 12.2 and 22.0). With all 22,838 real rows it takes 56 and 82 ms (smcli 80 and 94).
+- `prune` also removes refused text from the learned picks.
+- Vector cache: 7,778 unique commands index in 0.27 s; a query over 25,000 takes about 15 ms, plus 23 to 33 ms to load a model.
+- Relevance is weak so far: 3 of 5 plain-English questions gave poor results. Tasks 3.2 and 2.2 must meet the smcli benchmark in `smcli-search/tests/ranking.rs`.
+
 ### Phase 3: semantic search
 
 | Task | Done when |
@@ -193,6 +203,7 @@ Extends the current `@@` feature.
 | Task | Done when |
 |---|---|
 | 5.0 `theme`: compact inline Evangelion frame from `termup` | Frame tests pass at 80x24 and 40x12, with exact colors, terminal colors and `NO_COLOR` |
+| 5.0b Insertion safety: port `insertable` and `insertable_name` from `shell_quoting.rs` | A path is never inserted inside an open quote, a here-document, a backtick or arithmetic, where it could run code. The Rust cases pass, and real shells confirm them |
 | 5.1 History picker, inline | Selection is inserted; Esc leaves the prompt and the scrollback unchanged |
 | 5.2 Suggestions, semantic search on Tab, tldr mode | All mode switches work |
 | 5.3 Key bindings and the `init` key choice | The scenarios in `picker-hotkeys` pass; keys bound by other tools are kept |

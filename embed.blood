@@ -1,0 +1,116 @@
+// Model loading and encoding, the same method as `themble/models.blood`.
+// Nothing here downloads except `download_sparse_model`.
+namespace hmm
+
+const SPARSE_REPO: str = "minishlab/shimmer"
+
+/// A model that is absent or broken. Search falls back to keywords.
+pub struct NoModel { pub message: str }
+
+priv fn model_bytes(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { NoModel } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail NoModel { message: "$path: ${kind.message()}" },
+    }
+}
+
+/// Identity of a model from the content of its three files, to name its vector cache.
+pub fn model_id(dir: str) -> str needs { std.sys.Fs } fails { NoModel } {
+    let sum: u64 = 0
+    for name in ["model.safetensors", "tokenizer.json", "config.json"] {
+        sum = std.hash.xxh64(model_bytes(dir, name)?, sum)
+    }
+    "$sum"
+}
+
+// As themble: no truncation, and queries are weighted with 1.0.
+priv fn sparse_config(config: [u8], query: bool) -> std.bytes.Bytes fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"max_length":null"#)
+    if query { out.push_str(r#","norm_coefficient":1.0"#) }
+    while root.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key == "max_length" || (query && key == "norm_coefficient") { continue }
+        out.push_str(",${std.json.encode(key)}:")
+        out.push_bytes(field.value.raw()?)
+    }
+    if !root.at_end() { fail std.json.Bad { at: root.offset(), expected: "end of config", found: .Other } }
+    out.push_str("}")
+    out
+}
+
+priv fn load_model(dir: str, sparse: bool, query: bool) -> m2v_bd.Encoder needs { std.sys.Fs } fails { NoModel } {
+    let config = model_bytes(dir, "config.json")?
+    if sparse {
+        let changed = sparse_config(config, query) catch {
+            std.json.Bad { .. } => fail NoModel { message: "$dir: invalid config.json" },
+        }
+        config = std.bytes.Bytes.into_vec(move changed)
+    }
+    let tokenizer = model_bytes(dir, "tokenizer.json")?
+    let weights = model_bytes(dir, "model.safetensors")?
+    let encoder = m2v_bd.Encoder.from_bytes(tokenizer, move weights, config, query) catch {
+        m2v_bd.ModelError { message } => fail NoModel { message: "$dir: $message" },
+    }
+    if (encoder is .Dense(_)) == sparse { fail NoModel { message: "$dir: wrong model type" } }
+    move encoder
+}
+
+/// Loads the dense model in `dir`.
+pub fn load_dense(dir: str) -> m2v_bd.Encoder needs { std.sys.Fs } fails { NoModel } {
+    load_model(dir, false, false)?
+}
+
+/// Loads the sparse model in `dir`: `query` for a search text, else for cached commands.
+pub fn load_sparse(dir: str, query: bool) -> m2v_bd.Encoder needs { std.sys.Fs } fails { NoModel } {
+    load_model(dir, true, query)?
+}
+
+/// Where `m2v-bd` caches `shimmer`. The folder may not exist.
+pub fn sparse_model_dir() -> Option<str> needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+        .Some(xdg) if xdg.starts_with("/") => xdg,
+        _ => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            "$home/.cache"
+        }
+    }
+    .Some("$base/m2v-bd/minishlab+shimmer")
+}
+
+/// Downloads `shimmer` into the `m2v-bd` cache. For `init` and `reindex` only, never for a search.
+pub fn download_sparse_model() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { NoModel } {
+    let _ = m2v_bd.resolve_model_files(SPARSE_REPO) catch {
+        m2v_bd.ModelError { message } => fail NoModel { message },
+    }
+}
+
+/// Dense row of `text`; empty when `enc` is not a dense model.
+pub fn dense_row(enc: m2v_bd.Encoder, text: str) -> Vec<f32> {
+    let .Dense(m) = enc else { return [] }
+    m.encode(text)
+}
+
+/// Sparse row of `text`; empty when `enc` is a dense model.
+pub fn sparse_row(enc: m2v_bd.Encoder, text: str) -> m2v_bd.SparseRow {
+    match enc {
+        .Query(m) => m.encode_query(text),
+        .Document(m) => m.encode_document(text),
+        .Dense(_) => m2v_bd.SparseRow { indices: [], values: [] },
+    }
+}
+
+/// Encodes only the texts that `cache` has no row for. `texts` are those of `Cache.open`.
+pub fn fill_cache(mut cache: Cache, texts: [str], enc: m2v_bd.Encoder) {
+    for i in cache.missing() {
+        if enc is .Dense(_) {
+            cache.put_dense(i, dense_row(enc, texts[i]))
+        } else {
+            let row = sparse_row(enc, texts[i])
+            let ids: Vec<u32> = Vec.with_capacity(row.indices.len())
+            for id in row.indices { ids.push(id.to_u32()) }
+            cache.put_sparse(i, ids, row.values)
+        }
+    }
+}

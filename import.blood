@@ -56,7 +56,18 @@ pub fn import_smcli(mut db: bsqlite.Database, source: str, keep: (str, str) -> b
     // Commands first: a session added between the two reads is then still included.
     let commands = from.query("select id, uuid, session, started_at, duration_ms, directory, command, exit_code, deleted_at, author, intent, flags, pipestatus, expanded_command from commands order by id")?
     let sessions = from.query("select id, user, host, shell from sessions")?
-    db.transaction_immediate({ tx => copy_rows(mut tx, commands, sessions, keep)? })?
+    let picks = source_rows(mut from, "command_selections", "select query, command, kind, directory, selected_at from command_selections order by id")?
+    let files = source_rows(mut from, "file_selections", "select root, path, mode, query, cwd, selected_at from file_selections order by id")?
+    db.transaction_immediate({ tx => {
+        let done = copy_rows(mut tx, commands, sessions, keep)?
+        if picks is .Some(rows) {
+            copy_picks(mut tx, rows, keep)?
+        }
+        if files is .Some(rows) {
+            copy_file_picks(mut tx, rows, keep)?
+        }
+        done
+    } })?
 }
 
 priv fn copy_rows(mut db: bsqlite.Database, commands: bsqlite.RowSet, sessions: bsqlite.RowSet, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
@@ -94,6 +105,58 @@ priv fn copy_rows(mut db: bsqlite.Database, commands: bsqlite.RowSet, sessions: 
         added += 1
     }
     Imported { read: commands.len(), added: added, skipped: commands.len() - added - pruned, pruned: pruned }
+}
+
+/// .None when the source has no such table.
+priv fn source_rows(mut from: bsqlite.Database, table: str, sql: str) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = from.query_params("select 1 from sqlite_master where type = 'table' and name = ?", [bsqlite.OwnedVal.text(table)])?
+    if found.is_empty() {
+        return .None
+    }
+    .Some(from.query(sql)?)
+}
+
+/// Learned picks. A pick the filter refuses is left out, and a second import adds nothing.
+priv fn copy_picks(mut db: bsqlite.Database, rows: bsqlite.RowSet, keep: (str, str) -> bool) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    for r in 0..rows.len() {
+        let query = text_at(rows, r, 0)?
+        let parts = command_parts(text_at(rows, r, 1)?)
+        let directory = text_at(rows, r, 3)?
+        let expanded_kept = if parts.expanded is .Some(e) { keep(e, directory) } else { true }
+        if !expanded_kept || !keep(parts.command, directory) || (!query.is_empty() && !keep(query, directory)) {
+            continue
+        }
+        let values: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(query),
+            bsqlite.OwnedVal.text(command_key(parts.command, parts.expanded)),
+            bsqlite.OwnedVal.text(text_at(rows, r, 2)?),
+            bsqlite.OwnedVal.text(directory),
+            bsqlite.OwnedVal.Real(real_at(rows, r, 4)?),
+        ]
+        let found = db.query_params("select 1 from command_selections where query = ? and command = ? and kind = ? and directory = ? and selected_at = ?", values.clone())?
+        if found.is_empty() {
+            let _ = db.exec_params("insert into command_selections (query, command, kind, directory, selected_at) values (?, ?, ?, ?, ?)", values)?
+        }
+    }
+}
+
+priv fn copy_file_picks(mut db: bsqlite.Database, rows: bsqlite.RowSet, keep: (str, str) -> bool) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    for r in 0..rows.len() {
+        let root = text_at(rows, r, 0)?
+        let query = text_at(rows, r, 3)?
+        let cwd = opt_text_at(rows, r, 4)?
+        if !keep(text_at(rows, r, 1)?, root) || (!query.is_empty() && !keep(query, cwd ?? root.clone())) {
+            continue
+        }
+        let values: Vec<bsqlite.OwnedVal> = []
+        for column in 0..6 {
+            values.push(cell_at(rows, r, column)?)
+        }
+        let found = db.query_params("select 1 from file_selections where root = ? and path = ? and mode = ? and query = ? and cwd is ? and selected_at = ?", values.clone())?
+        if found.is_empty() {
+            let _ = db.exec_params("insert into file_selections (root, path, mode, query, cwd, selected_at) values (?, ?, ?, ?, ?, ?)", values)?
+        }
+    }
 }
 
 priv fn cell_at(rows: bsqlite.RowSet, row: u64, column: u64) -> bsqlite.OwnedVal fails { StoreError } {

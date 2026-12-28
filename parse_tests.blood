@@ -1,0 +1,173 @@
+namespace hmm
+
+priv fn joined(words: Vec<str>) -> str {
+    std.text.join(words, "|")
+}
+
+priv fn src_only(word: str) -> bool {
+    word == "src"
+}
+
+priv fn placeholders(command: str, shell: str) -> str {
+    if path_placeholders(command, shell, { w => src_only(w) }) is .Some(p) {
+        return p.text.clone()
+    }
+    "-"
+}
+
+priv fn last_word(command: str) -> str {
+    last_command_word(command, "bash") ?? "-"
+}
+
+test "glob_match_pathological_is_fast" {
+    let pattern = ""
+    for _i in 0..11 {
+        pattern.push("*a")
+    }
+    pattern.push("b")
+    let text = ""
+    for _i in 0..320 {
+        text.push("a")
+    }
+    assert(!glob_match(pattern, text))
+}
+
+test "glob matches stars, classes and segments" {
+    assert(glob_match("src/**/*.rs", "src/a/b/c.rs"))
+    assert(glob_match("src/**/*.rs", "src/c.rs"))
+    assert(!glob_match("src/*.rs", "src/a/c.rs"))
+    assert(glob_match("a?[!x][a-c]", "abyb"))
+    assert(!glob_match("a[!x]", "ax"))
+    assert(glob_match("a[", "a["))
+}
+
+test "path_arguments_use_placeholder_detection" {
+    let got = path_arguments("/bin/tool --out=a.txt 'some dir' | cat b.md", "bash", { p => p == "some dir" })
+    assert(joined(got) == "a.txt|some dir|b.md")
+}
+
+test "last_command_segments" {
+    assert(last_word("echo 'a|b'; cd @") == "cd")
+    assert(last_word(r#"cat "a;b""#) == "cat")
+    assert(last_word("cat a && mkdir @") == "mkdir")
+    assert(last_word("cat a | ") == "-")
+}
+
+test "parse_commands_and_flags" {
+    let .Some(p) = parse_command("FOO=1 /usr/bin/git commit -m 'fix it' --amend file") else {
+        assert(false)
+        return
+    }
+    assert(p.main_command == "/usr/bin/git")
+    assert((p.subcommand.clone() ?? "") == "commit")
+    assert(p.flags.len() == 2)
+    assert(p.flags[0].name == "-m" && (p.flags[0].value.clone() ?? "") == "fix it")
+    assert(p.flags[1].name == "--amend" && p.flags[1].value.is_none())
+    assert(joined(p.targets) == "file")
+    assert(joined(p.arguments) == "commit|-m|fix it|--amend|file")
+    assert(subcommand_of("bun create cloudflare@latest") == "create")
+    assert(subcommand_of("bun i -g x") == "i")
+    assert(subcommand_of("cat ./notes.txt") == "-")
+    assert(subcommand_of("npx @scope/pkg init") == "-")
+    assert(parse_command("ls | wc -l").is_none())
+    assert(parse_command("echo $(date)").is_none())
+    assert(joined(command_flags("ls -la | grep --color=auto x")) == "-la|--color")
+    let .Some(w) = shell_words(r#"echo "a\$b\c" # comment"#) else {
+        assert(false)
+        return
+    }
+    assert(joined(w) == r#"echo|a$b\c"#)
+}
+
+priv fn subcommand_of(command: str) -> str {
+    if parse_command(command) is .Some(p) {
+        return p.subcommand.clone() ?? "-"
+    }
+    "?"
+}
+
+test "detect_own_commands" {
+    assert(is_own_command("smcli search x"))
+    assert(is_own_command("hmm search x"))
+    assert(is_own_command("A=1 /opt/bin/smcli"))
+    assert(is_own_command("swift run -c release smcli history"))
+    assert(!is_own_command("git status"))
+    assert(is_own_command("make fresh && dist/smcli search x"))
+    assert(is_own_command("B=/repo/.build/release/smcli\n$$B init --potion\n$${B} history"))
+    assert(is_own_command(r#"$$B search "undo the last commit""#))
+    assert(!is_own_command("$$EDITOR notes.md"))
+    assert(!is_own_command("echo a | grep smcli"))
+    assert((program_of("/usr/bin/git status") ?? "") == "git")
+}
+
+test "path_placeholders_replace_paths_and_preserve_non_paths" {
+    assert(placeholders("cp notes/a.md backup/", "bash") == "cp @ @")
+    assert(placeholders(r#"rm -rf "old file.md""#, "bash") == "rm -rf @")
+    assert(placeholders("vim ~/x.toml", "bash") == "vim @")
+    assert(placeholders("git log", "bash") == "-")
+    assert(placeholders("ls src", "bash") == "ls @")
+    assert(placeholders("npm i @scope/pkg ./a.md", "bash") == "npm i @scope/pkg @")
+    assert(placeholders("FOO=./a.md cat b.txt", "bash") == "FOO=./a.md cat @")
+    assert(placeholders("cargo build --manifest-path=x/Cargo.toml", "bash") == "cargo build --manifest-path=@")
+    assert(placeholders("git clone https://x.com/r.git", "bash") == "-")
+    assert(placeholders("echo hi > out.log", "bash") == "echo hi > @")
+    assert(placeholders("curl --url=https://x.com/a", "bash") == "-")
+    assert(placeholders("find --name=*.rs", "bash") == "-")
+    assert(path_placeholders("ls -a", "bash", { _w => true }).is_none())
+    assert(placeholders(r#"cmd --out="x/a""#, "bash") == "cmd --out=@")
+}
+
+test "path_placeholders report the first placeholder offset" {
+    let .Some(p) = path_placeholders("cp é/a b/", "bash", { _w => false }) else {
+        assert(false)
+        return
+    }
+    assert(p.text == "cp @ @" && p.cursor == 3)
+}
+
+test "path_placeholders_mixed_word_substitution" {
+    assert(placeholders(r#"echo prefix"$(cat a.md)""#, "bash") == r#"echo prefix"$(cat @)""#)
+}
+
+test "path_placeholders_restores_outer_redirection" {
+    assert(placeholders("echo > $(echo a.md) b.md", "bash") == "echo > $(echo @) @")
+}
+
+test "path_placeholders_escaped_dollar_is_literal" {
+    assert(placeholders("cat \\$$HOME/x.md $$HOME/y.md", "bash") == "cat @ $$HOME/y.md")
+    assert(placeholders("cmd --out=\\$$HOME/x.md", "bash") == "cmd --out=@")
+}
+
+test "path_placeholders_command_substitutions_and_groups" {
+    assert(placeholders(r#"eval "$(/a/b/smcli shell-init zsh)""#, "bash") == r#"eval "$(@ shell-init zsh)""#)
+    assert(placeholders(r#"cat "$(ls notes/)""#, "bash") == r#"cat "$(ls @)""#)
+    assert(placeholders("cat `ls notes/`", "bash") == "cat `ls @`")
+    assert(placeholders("diff <(sort a.txt) <(sort b.txt)", "bash") == "diff <(sort @) <(sort @)")
+    assert(placeholders(r#"rm "old file.md""#, "bash") == "rm @")
+    assert(placeholders("cp $$HOME/x.md dir/", "bash") == "cp $$HOME/x.md @")
+    assert(placeholders("(cd src && make)", "bash") == "(cd @ && make)")
+    assert(placeholders("./run.sh a.md", "bash") == "@ @")
+    assert(placeholders("git log", "bash") == "-")
+    assert(placeholders(r#"echo "$(ls notes/""#, "bash") == "-")
+    assert(placeholders(r#"eval "$(/a/b/smcli shell-init zsh)""#, "zsh") == r#"eval "$(@ shell-init zsh)""#)
+    assert(placeholders("cat (ls notes/)", "fish") == "cat (ls @)")
+    assert(placeholders(r#"echo "a/b""#, "fish") == "echo @")
+    assert(placeholders(r#"echo "(ls notes/)""#, "fish") == r#"echo "(ls @)""#)
+    assert(placeholders(r#"echo abc"unfinished"#, "bash") == "-")
+    assert(placeholders("echo a.md )", "bash") == "-")
+    assert(placeholders(r#"echo "prefix/a $(cat b.md) suffix/c""#, "bash") == r#"echo "prefix/a $(cat @) suffix/c""#)
+    assert(placeholders(r#"eval "$(/a/b/smcli shell-init zsh)""#, "fish") == r#"eval "$(@ shell-init zsh)""#)
+}
+
+test "safe_words" {
+    assert(quote_word("-foo", "zsh") == "./-foo")
+    assert(quote_word("a'b", "bash") == r"'a'\''b'")
+    assert(quote_word("a\nb", "bash") == r"$'a\nb'")
+    assert(quote_word("a b", "fish") == "'a b'")
+    assert(quote_word("a\nb", "fish") == r"'a'\n'b'")
+    assert(quote_word("", "zsh") == "''")
+}
+
+test "words split at every Unicode space, as smcli does" {
+    assert(joined(shell_words("ls a\u{202f}b") ?? []) == "ls|a|b")
+}

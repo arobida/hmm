@@ -20,7 +20,9 @@ test "cli: every command" {
 
 test "cli: usage errors" {
     assert refused([])
-    assert refused(["suggest"])
+    assert refused(["suggest", "--limit", "0"])
+    assert refused(["suggest", "--dir", "relative"])
+    assert refused(["context", "x"])
     assert refused(["record", "zsh"])
     assert refused(["shell-init", "tcsh"])
     assert refused(["history", "--limit"])
@@ -55,4 +57,10 @@ test "cli: history json, newest first, with run counts" {
     assert text.contains(r#""exitCode":0"#)
     assert !text.contains(r#""id":"1""#)
     assert !text.contains("author")
+}
+
+test "cli: suggest and context" {
+    assert parse_args(["suggest", "git", "co", "--dir", "/a", "-n", "3", "--json"])? == Action.Suggest { prefix: "git co", dir: .Some("/a"), limit: 3, json: true }
+    assert parse_args(["suggest", "--", "--json"])? == Action.Suggest { prefix: "--json", dir: .None, limit: 10, json: false }
+    assert parse_args(["context", "--json"])? == Action.Context { dir: .None, json: true }
 }

@@ -1,0 +1,54 @@
+namespace hmm
+
+test "an absent or broken model is an error with a message" {
+    provide { std.sys.MemFs } {
+        let _ = load_dense("/none") catch { NoModel { message } => { assert message.contains("/none/config.json"); return } }
+        assert false
+    }
+}
+
+test "a broken model does not trap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        for name in ["model.safetensors", "tokenizer.json", "config.json"] {
+            std.sys.Fs.write("/m/$name", std.bytes.of_str("junk"))?
+        }
+        assert model_id("/m")?.len() > 0
+        let failed: u64 = 0
+        for sparse in [false, true] {
+            let _ = load_model("/m", sparse, false) catch { NoModel { .. } => { failed += 1; continue } }
+        }
+        assert failed == 2
+    }
+}
+
+test "sparse config removes truncation and overrides only query weighting" {
+    let cfg = std.bytes.of_str(r#"{"max_length":12,"norm_coefficient":2,"k1":0.2}"#)
+    assert sparse_config(cfg, true)?.into_str()? == r#"{"max_length":null,"norm_coefficient":1.0,"k1":0.2}"#
+    assert sparse_config(cfg, false)?.into_str()? == r#"{"max_length":null,"norm_coefficient":2,"k1":0.2}"#
+}
+
+priv fn finds_docker(dir: str) needs { std.sys.Fs } fails { NoModel } {
+    let docs = load_sparse(dir, false)?
+    let query = load_sparse(dir, true)?
+    let texts = ["git commit --amend", "docker ps"]
+    let cache = Cache.open("/nonexistent/hmm-test", "t", true, texts)
+    fill_cache(mut cache, texts, docs)
+    assert cache.missing().is_empty()
+    let q = sparse_row(query, "docker containers")
+    let ids: Vec<u32> = []
+    for id in q.indices { ids.push(id.to_u32()) }
+    let hits = cache.scan_sparse(ids, q.values)
+    hits.sort_by(hit_order)
+    assert hits[0].row == 1
+}
+
+// Skips when the sparse model is not on this machine.
+test "a real sparse model fills a cache and finds its command" {
+    provide { std.sys.Host } {
+        let found = sparse_model_dir()
+        assert found.is_some()
+        let .Some(dir) = found else { return }
+        if std.sys.Fs.exists(std.path.join(dir, "model.safetensors"))? { finds_docker(dir)? }
+    }
+}

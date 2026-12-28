@@ -1,0 +1,683 @@
+namespace hmm
+
+// Ranking of history and project commands (port of smcli's ranking.rs and the scan in history.rs).
+// Everything here is pure: the caller collects the evidence and passes it in.
+
+/// Usage halves every two weeks, so habits outweigh one-offs without old habits winning forever.
+priv const USAGE_HALF_LIFE: f64 = 1209600.0
+
+priv const SIGNAL_NAMES: [str; 9] = ["project", "transition", "selection", "script", "hint", "path", "files", "alias", "kind"]
+
+@derive(std.Show, std.Eq)
+pub enum RankError {
+    UnknownSignal { name: str },
+}
+
+/// The signals switched off by `HMM_RANKING_OFF=a,b`.
+pub fn parse_ranking_off(value: str) -> Set<str> fails { RankError } {
+    let off: Set<str> = Set.new()
+    for part in value.split(",") {
+        let name = part.trim().clone()
+        if name.is_empty() {
+            continue
+        }
+        let known = false
+        for i in 0..SIGNAL_NAMES.len() {
+            known = known || SIGNAL_NAMES[i] == name
+        }
+        if !known {
+            fail RankError.UnknownSignal { name: move name }
+        }
+        let _ = off.insert(move name)
+    }
+    off
+}
+
+/// History is counted under one key for the typed text and its expansion, encoded as smcli stores it in
+/// `command_selections`.
+pub fn command_key(command: str, expanded: Option<str>) -> str {
+    if expanded is .Some(e) {
+        let parts: Vec<str> = [command.clone(), e.clone()]
+        return "\0${std.json.encode(parts)}"
+    }
+    command.clone()
+}
+
+pub struct CommandParts {
+    pub command: str
+    pub expanded: Option<str> = .None
+}
+
+pub fn command_parts(key: str) -> CommandParts {
+    if key.starts_with("\0") {
+        let parts = std.json.decode<Vec<str>>(key[1..key.len()].clone()) catch { std.json.Bad {} => [] }
+        if parts.len() == 2 {
+            return CommandParts { command: parts[0].clone(), expanded: .Some(parts[1].clone()) }
+        }
+    }
+    CommandParts { command: key.clone() }
+}
+
+/// The expansion when there is one, else the typed text.
+pub fn primary_of(key: str) -> str {
+    let parts = command_parts(key)
+    parts.expanded ?? parts.command.clone()
+}
+
+/// A command the project suggests whether or not it was ever run.
+pub struct Candidate {
+    pub command: str
+    /// A Git-state hint; otherwise a project script.
+    pub hint: bool = false
+    /// Shown in `why`: `npm script`, `rebase in progress`.
+    pub reason: str
+}
+
+pub struct RankContext {
+    /// The nearest manifest's directory: runs below it count as the same project.
+    pub project_root: Option<str> = .None
+    pub project_kind: Option<str> = .None
+    pub candidates: Vec<Candidate> = []
+    /// Programs the project's files point to (`make` for a Makefile), each with the reason it is boosted.
+    pub programs: Map<str, str> = Map.new()
+    pub off: Set<str> = Set.new()
+}
+
+pub fn RankContext.uses(c: RankContext, signal: str) -> bool {
+    !c.off.contains(signal.clone())
+}
+
+pub fn RankContext.in_project(c: RankContext, directory: str) -> bool {
+    let .Some(root) = c.project_root else { return false }
+    c.uses("project") && (directory == root || (root != "/" && directory.starts_with("$root/")))
+}
+
+/// The cwd project's kind when the same-kind tier applies.
+pub fn RankContext.kind(c: RankContext) -> Option<str> {
+    if c.uses("kind") { c.project_kind.clone() } else { .None }
+}
+
+/// True when one directory is above or below the other.
+pub fn nested(here: str, directory: str) -> bool {
+    here != "/" && directory != "/" && (directory.starts_with("$here/") || here.starts_with("$directory/"))
+}
+
+// ---- project candidates ----
+
+/// Programs each project kind is driven by.
+pub fn kind_programs(kind: str) -> Vec<str> {
+    match kind {
+        "make" => ["make"],
+        "node" => ["npm", "npx", "pnpm", "yarn", "bun"],
+        "rust" => ["cargo"],
+        "python" => ["python", "python3", "pip", "pytest", "uv", "poetry"],
+        "go" => ["go"],
+        "swift" => ["swift"],
+        "deno" => ["deno"],
+        "ruby" | "rake" => ["bundle", "rake", "ruby"],
+        "php" => ["composer", "php"],
+        "maven" => ["mvn", "mvnw"],
+        "gradle" => ["gradle", "gradlew"],
+        "elixir" => ["mix"],
+        "dart" => ["dart", "flutter"],
+        "cmake" => ["cmake"],
+        "just" => ["just"],
+        "task" => ["task"],
+        "compose" | "docker" => ["docker", "docker-compose"],
+        _ => [],
+    }
+}
+
+pub fn project_programs(context: ProjectContext) -> Map<str, str> {
+    let found: Map<str, str> = Map.new()
+    for p in 0..context.projects.len() {
+        for file in context.projects[p].manifests {
+            let .Some(kind) = manifest_kind(file) else { continue }
+            for program in kind_programs(kind) {
+                if !found.contains(program.clone()) {
+                    found.insert(program.clone(), "$file in project")
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Only plain identifiers, so a hostile `package.json` cannot put shell syntax on someone's command line.
+priv fn plain_name(name: str) -> bool {
+    let at: u64 = 0
+    for c in name.chars() {
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !(alnum || (at > 0 && (c == '.' || c == ':' || c == '@' || c == '/' || c == '-'))) {
+            return false
+        }
+        at += 1
+    }
+    !name.is_empty()
+}
+
+priv fn node_manager(manager: str) -> bool {
+    manager == "npm" || manager == "pnpm" || manager == "yarn" || manager == "bun"
+}
+
+priv fn script_candidate(command: str, reason: str) -> Candidate {
+    Candidate { command: command.clone(), reason: reason.clone() }
+}
+
+/// Commands the project and Git state point to. `up` is the way from the queried directory to the
+/// project root (`../..`), .None at the root. Only names present in a manifest are produced.
+pub fn project_candidates(context: ProjectContext, up: Option<str>) -> Vec<Candidate> {
+    let found: Vec<Candidate> = []
+    if context.repository is .Some(repository) {
+        if repository.operation is .Some(operation) {
+            let verbs: Vec<str> = match operation {
+                "rebase" | "cherry-pick" | "revert" | "am" => ["--continue", "--abort", "--skip"],
+                "merge" => ["--continue", "--abort"],
+                "bisect" => ["good", "bad", "reset"],
+                _ => [],
+            }
+            for verb in verbs {
+                found.push(Candidate { command: "git $operation $verb", hint: true, reason: "$operation in progress" })
+            }
+        }
+    }
+    if context.projects.is_empty() {
+        return found
+    }
+    let manager = context.projects[0].package_manager ?? ""
+    let runner = if node_manager(manager) { manager.clone() } else { "" }
+    for s in 0..context.projects[0].scripts.len() {
+        let file = context.projects[0].scripts[s].file.clone()
+        let lower = file.lower()
+        for name in context.projects[0].scripts[s].names {
+            if !plain_name(name) {
+                continue
+            }
+            match lower {
+                "package.json" => {
+                    let command = if runner == "yarn" { "yarn $name" } else { "${if runner.is_empty() { "npm" } else { runner }} run $name" }
+                    found.push(script_candidate(command, "package.json script"))
+                    if (runner.is_empty() || runner == "npm") && (name == "test" || name == "start") {
+                        found.push(script_candidate("npm $name", "package.json script"))
+                    }
+                },
+                "makefile" | "gnumakefile" => {
+                    let command = if up is .Some(u) { "make -C $u $name" } else { "make $name" }
+                    found.push(script_candidate(command, "Makefile target"))
+                },
+                "cargo.toml" => found.push(script_candidate("cargo run --bin $name", "Cargo binary")),
+                "package.swift" => {
+                    if !name.ends_with("Tests") {
+                        found.push(script_candidate("swift build --target $name", "Package.swift target"))
+                    }
+                },
+                "pyproject.toml" => {
+                    if manager == "uv" || manager == "poetry" || manager == "pdm" || manager == "pipenv" {
+                        found.push(script_candidate("$manager run $name", "pyproject script"))
+                    }
+                },
+                "deno.json" | "deno.jsonc" => found.push(script_candidate("deno task $name", "deno task")),
+                "composer.json" => found.push(script_candidate("composer run $name", "composer script")),
+                "justfile" | ".justfile" => found.push(script_candidate("just $name", "justfile recipe")),
+                "taskfile.yml" | "taskfile.yaml" => found.push(script_candidate("task $name", "Taskfile task")),
+                "rakefile" => {
+                    let rake = if context.projects[0].manifests.contains("Gemfile") { "bundle exec rake" } else { "rake" }
+                    found.push(script_candidate("$rake $name", "Rakefile task"))
+                },
+                _ => {},
+            }
+        }
+    }
+    let manifests = context.projects[0].manifests.clone()
+    for file in manifests {
+        for command in standard_commands(file.lower(), manifests, manager, up) {
+            found.push(script_candidate(command, "$file project"))
+        }
+    }
+    found
+}
+
+/// The usual commands for a manifest, whatever it declares. Fixed text: only the tool varies, and only
+/// between known names.
+priv fn standard_commands(file: str, manifests: Vec<str>, manager: str, up: Option<str>) -> Vec<str> {
+    match file {
+        "package.swift" => ["swift build", "swift test", "swift run"],
+        "package.json" => ["${if node_manager(manager) { manager.clone() } else { "npm" }} install"],
+        "deno.json" | "deno.jsonc" => ["deno test", "deno lint", "deno fmt"],
+        "cargo.toml" => ["cargo build", "cargo test", "cargo run", "cargo check", "cargo clippy", "cargo fmt"],
+        "pyproject.toml" => match manager {
+            "uv" => ["uv sync", "uv run pytest"],
+            "poetry" => ["poetry install", "poetry run pytest"],
+            _ => ["pytest"],
+        },
+        "go.mod" => ["go build ./...", "go test ./...", "go run .", "go vet ./...", "go mod tidy"],
+        "gemfile" => ["bundle install", "bundle exec rspec"],
+        "composer.json" => ["composer install", "composer update"],
+        "pom.xml" => {
+            let mvn = if !manifests.contains("mvnw") { "mvn" } else if up is .Some(u) { "$u/mvnw" } else { "./mvnw" }
+            ["$mvn clean install", "$mvn test", "$mvn package"]
+        },
+        "build.gradle.kts" | "build.gradle" => {
+            let gradle = if !manifests.contains("gradlew") { "gradle" } else if up is .Some(u) { "$u/gradlew" } else { "./gradlew" }
+            ["$gradle build", "$gradle test", "$gradle run"]
+        },
+        "mix.exs" => ["mix deps.get", "mix compile", "mix test", "iex -S mix"],
+        "pubspec.yaml" => ["dart pub get", "dart test", "dart run"],
+        "cmakelists.txt" => ["cmake -B build", "cmake --build build"],
+        "compose.yaml" | "compose.yml" | "docker-compose.yml" | "docker-compose.yaml" => ["docker compose up", "docker compose up -d", "docker compose down", "docker compose build", "docker compose logs -f"],
+        "dockerfile" => ["docker build ."],
+        _ => [],
+    }
+}
+
+// ---- picks ----
+
+/// One pick: what the user typed when they chose a command.
+pub struct Pick {
+    pub query: str
+    pub command: str
+    pub time: f64
+}
+
+pub fn normalize_query(query: str) -> str {
+    let words: Vec<str> = []
+    for word in query.lower().replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") {
+        if !word.is_empty() {
+            words.push(word.clone())
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn word_set(s: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for word in s.split(" ") {
+        let _ = out.insert(word.clone())
+    }
+    out
+}
+
+/// 1 for the same query, 0.6 when the current one `a` starts the picked one `b`, 0.25 when it extends it,
+/// and half the word overlap when several words are shared. An empty query only matches an empty one.
+pub fn similarity(a: str, b: str) -> f64 {
+    if a == b {
+        return 1.0
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0
+    }
+    if char_count(a) >= 2 && b.starts_with(a) {
+        return 0.6
+    }
+    if char_count(b) >= 2 && a.starts_with(b) {
+        return 0.25
+    }
+    let left = word_set(a)
+    let right = word_set(b)
+    if left.len() <= 1 || right.len() <= 1 {
+        return 0.0
+    }
+    let shared: u64 = 0
+    for word in left.items_view() {
+        if right.contains(word.clone()) {
+            shared += 1
+        }
+    }
+    let overlap = shared.to_f64() / (left.len() + right.len() - shared).to_f64()
+    if overlap >= 0.5 { 0.5 * overlap } else { 0.0 }
+}
+
+priv fn decay(age: f64) -> f64 {
+    std.f64.exp2(0.0 - std.f64.max(age, 0.0) / USAGE_HALF_LIFE)
+}
+
+/// Per command: each pick for a similar query weighs 0.5^(age / half-life) x similarity.
+pub fn pick_weights(picks: Vec<Pick>, query: str, now: f64) -> Map<str, f64> {
+    let wanted = normalize_query(query)
+    let weights: Map<str, f64> = Map.new()
+    for i in 0..picks.len() {
+        let alike = similarity(wanted, normalize_query(picks[i].query))
+        if alike > 0.0 {
+            let sum = weights.lookup(picks[i].command.clone()) ?? 0.0
+            weights.insert(picks[i].command.clone(), sum + alike * decay(now - picks[i].time))
+        }
+    }
+    weights
+}
+
+// ---- usage: frequency, recency, directory and exit status ----
+
+/// One stored run.
+pub struct Run {
+    pub command: str
+    pub expanded: Option<str> = .None
+    pub directory: str
+    pub started_at: f64
+    pub exit_code: i64
+}
+
+/// Where the query comes from. `kinds` holds the project kind of run directories outside this project.
+pub struct Query {
+    pub here: str
+    pub now: f64
+    pub kinds: Map<str, str> = Map.new()
+}
+
+priv struct Tally {
+    score: f64 = 0.0
+    runs: u64 = 0
+    runs_here: u64 = 0
+    project_runs: u64 = 0
+    kind_runs: u64 = 0
+    last_run: f64 = 0.0
+    last_exit_code: i64 = 0
+}
+
+pub struct Board {
+    priv tallies: Map<str, Tally> = Map.new()
+    pub scores: Map<str, f64> = Map.new()
+    /// Reasons added by signals, in the order they applied.
+    pub reasons: Map<str, Vec<str>> = Map.new()
+    priv own: Map<str, bool> = Map.new()
+    priv answering: Map<str, bool> = Map.new()
+}
+
+/// Programs whose exit code 1 is an answer ("no match", "files differ", "false"), not an error.
+pub fn answers_with_exit_code(command: str) -> bool {
+    let .Some(program) = program_of(command) else { return false }
+    match program {
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "pgrep" | "diff" | "cmp" | "colordiff" | "test" | "[" | "which" | "type" | "command" | "false" => true,
+        _ => false,
+    }
+}
+
+/// Adds one run; runs must come oldest first. smcli and hmm command lines are not counted.
+pub fn Board.add(mut board: Board, run: Run, query: Query, context: RankContext) {
+    let key = command_key(run.command, run.expanded)
+    let primary = run.expanded ?? run.command.clone()
+    let own = if board.own.lookup(key.clone()) is .Some(known) {
+        known
+    } else {
+        let found = is_own_command(primary)
+        board.own.insert(key.clone(), found)
+        found
+    }
+    if own {
+        return
+    }
+    let here = run.directory == query.here
+    let in_project = context.in_project(run.directory)
+    let near = nested(query.here, run.directory)
+    let same_kind = !here && !in_project && !near && context.kind().is_some() && query.kinds.lookup(run.directory.clone()) == context.kind()
+    let weight = decay(query.now - run.started_at)
+    weight = weight * if here { 4.0 } else if in_project { 3.0 } else if near { 2.0 } else if same_kind { 1.5 } else { 1.0 }
+    // 130 and 141 mean stopped with Ctrl-C or by a closed pipe, not failed.
+    if run.exit_code != 0 && run.exit_code != 130 && run.exit_code != 141 {
+        let answers = if board.answering.lookup(key.clone()) is .Some(known) {
+            known
+        } else {
+            let found = answers_with_exit_code(primary)
+            board.answering.insert(key.clone(), found)
+            found
+        }
+        if !(run.exit_code == 1 && answers) {
+            weight = weight * 0.25
+        }
+    }
+    let tally = board.tallies.remove(key.clone()) ?? Tally {}
+    tally.score += weight
+    tally.runs += 1
+    if here {
+        tally.runs_here += 1
+    }
+    if in_project {
+        tally.project_runs += 1
+    }
+    if same_kind {
+        tally.kind_runs += 1
+    }
+    tally.last_run = run.started_at
+    tally.last_exit_code = run.exit_code
+    board.scores.insert(key.clone(), tally.score)
+    board.tallies.insert(move key, move tally)
+}
+
+// ---- signals ----
+
+priv fn Board.note(mut board: Board, key: str, reason: str) {
+    let lines = board.reasons.remove(key.clone()) ?? []
+    lines.push(reason.clone())
+    board.reasons.insert(key.clone(), move lines)
+}
+
+priv fn Board.scale(mut board: Board, key: str, factor: f64, reason: str) {
+    if board.scores.lookup(key.clone()) is .Some(score) {
+        board.scores.insert(key.clone(), score * factor)
+        board.note(key, reason)
+    }
+}
+
+/// Why a command's program matches a file of the project (`Makefile in project`), unless scripts are off.
+pub fn project_file_reason(context: RankContext, key: str) -> Option<str> {
+    if !context.uses("script") || context.programs.len() == 0 {
+        return .None
+    }
+    let text = primary_of(key)
+    // Cheap test first: parsing every command of a long history is slow.
+    let possible = false
+    for i in 0..context.programs.keys_view().len() {
+        possible = possible || text.contains(context.programs.keys_view()[i])
+    }
+    if !possible {
+        return .None
+    }
+    let .Some(program) = program_of(text) else { return .None }
+    // `npm run x` names a script, and this project lists its own: an unlisted x gets no project evidence.
+    for i in 0..context.candidates.len() {
+        if context.candidates[i].reason != "package.json script" {
+            continue
+        }
+        let words = context.candidates[i].command.split(" ")
+        if words.len() == 3 && words[1] == "run" && text.starts_with("${words[0]} run ") {
+            return .None
+        }
+    }
+    context.programs.lookup(program)
+}
+
+/// What the history says about this moment: the session's previous command, what followed it, and picks.
+pub struct History {
+    pub previous: Option<str> = .None
+    pub followers: Map<str, u64> = Map.new()
+    pub picks: Vec<Pick> = []
+}
+
+/// Applies the project, transition, selection, script and hint signals to the usage scores.
+///
+/// - A command run by a program the project's files point to is multiplied by 1.25.
+/// - A project script already in history is multiplied by 1.5; one that never ran enters at 0.3.
+/// - A command that often follows the session's previous one is multiplied by up to 7.
+/// - A command picked for a similar query is multiplied by up to 5.
+/// - A Git-state hint is lifted just above the best score.
+pub fn Board.apply_signals(mut board: Board, prefix: str, query: Query, context: RankContext, history: History) {
+    if context.programs.len() > 0 {
+        let scripted: Set<str> = Set.new()
+        for i in 0..context.candidates.len() {
+            if !context.candidates[i].hint {
+                let _ = scripted.insert(context.candidates[i].command.clone())
+            }
+        }
+        let keys: Vec<str> = []
+        for i in 0..board.scores.keys_view().len() {
+            keys.push(board.scores.keys_view()[i].clone())
+        }
+        for key in keys {
+            if !scripted.contains(key.clone()) {
+                if project_file_reason(context, key) is .Some(reason) {
+                    board.scale(key, 1.25, reason)
+                }
+            }
+        }
+    }
+    if context.uses("script") {
+        for i in 0..context.candidates.len() {
+            if context.candidates[i].hint || !context.candidates[i].command.starts_with(prefix) {
+                continue
+            }
+            let key = context.candidates[i].command.clone()
+            if board.scores.contains(key.clone()) {
+                board.scale(key, 1.5, context.candidates[i].reason)
+            } else {
+                board.scores.insert(key.clone(), 0.3)
+                board.note(key, context.candidates[i].reason)
+            }
+        }
+    }
+    if context.uses("transition") && history.followers.len() > 0 {
+        if history.previous is .Some(previous) {
+            let total: u64 = 0
+            for i in 0..history.followers.keys_view().len() {
+                total += history.followers.lookup(history.followers.keys_view()[i].clone()) ?? 0
+            }
+            let after = command_parts(previous).command.clone()
+            for i in 0..history.followers.keys_view().len() {
+                let key = history.followers.keys_view()[i].clone()
+                let count = (history.followers.lookup(key.clone()) ?? 0).to_f64()
+                let share = count / total.to_f64()
+                board.scale(key, 1.0 + 6.0 * share * std.f64.min(count / 3.0, 1.0), "often follows $after")
+            }
+        }
+    }
+    if context.uses("selection") {
+        let weights = pick_weights(history.picks, prefix, query.now)
+        for i in 0..weights.keys_view().len() {
+            let key = weights.keys_view()[i].clone()
+            let weight = weights.lookup(key.clone()) ?? 0.0
+            board.scale(key, 1.0 + std.f64.min(2.0 * weight, 4.0), "picked for similar searches")
+        }
+    }
+    if context.uses("hint") {
+        board.lift_hints(prefix, context)
+    }
+}
+
+priv fn Board.lift_hints(mut board: Board, prefix: str, context: RankContext) {
+    let hints: Vec<str> = []
+    let reason = ""
+    for i in 0..context.candidates.len() {
+        if context.candidates[i].hint && context.candidates[i].command.starts_with(prefix) {
+            hints.push(context.candidates[i].command.clone())
+            reason = context.candidates[i].reason.clone()
+        }
+    }
+    if hints.is_empty() {
+        return
+    }
+    let best = 1.0
+    for i in 0..board.scores.keys_view().len() {
+        let key = board.scores.keys_view()[i].clone()
+        if !hints.contains(key) {
+            best = std.f64.max(best, board.scores.lookup(key) ?? 0.0)
+        }
+    }
+    for i in 0..hints.len() {
+        let lifted = best * (1.1 - 0.01 * i.to_f64())
+        let score = board.scores.lookup(hints[i].clone()) ?? 0.0
+        board.scores.insert(hints[i].clone(), std.f64.max(score, lifted))
+        board.note(hints[i], reason)
+    }
+}
+
+/// The path and files signals, added after usage so that usage dominates. `available` holds the keys
+/// whose program is on the caller's PATH, `present` those whose file argument exists here.
+pub fn Board.apply_shell_evidence(mut board: Board, context: RankContext, available: Set<str>, present: Set<str>) {
+    if context.uses("path") {
+        for key in available.items_view() {
+            if board.scores.lookup(key.clone()) is .Some(score) {
+                board.scores.insert(key.clone(), score + 0.1)
+                board.note(key, "program found in PATH")
+            }
+        }
+    }
+    if context.uses("files") {
+        for key in present.items_view() {
+            if board.scores.lookup(key.clone()) is .Some(score) {
+                board.scores.insert(key.clone(), score + 0.08)
+                board.note(key, "input file exists")
+            }
+        }
+    }
+}
+
+// ---- results ----
+
+pub struct Ranked {
+    pub key: str
+    pub score: f64
+    pub runs: u64 = 0
+    pub runs_here: u64 = 0
+    pub last_run: Option<f64> = .None
+    pub last_exit_code: i64 = 0
+    pub why: Vec<str> = []
+}
+
+priv struct Order {
+    key: str
+    score: f64
+    last_run: f64
+}
+
+/// The best `limit` commands: score, then most recent, then text. `why` says where each was used, then
+/// what the signals found.
+pub fn Board.ranked(board: Board, limit: u64, context: RankContext) -> Vec<Ranked> {
+    let order: Vec<Order> = []
+    for i in 0..board.scores.keys_view().len() {
+        let key = board.scores.keys_view()[i].clone()
+        let last = if board.tallies.get_view(key.clone()) is .Some(t) { t.last_run } else { std.f64.NEG_INFINITY }
+        order.push(Order { score: board.scores.lookup(key.clone()) ?? 0.0, last_run: last, key: move key })
+    }
+    order.sort_by(|a: Order, b: Order| {
+        if a.score != b.score {
+            if a.score > b.score { Ordering.Less } else { Ordering.Greater }
+        } else if a.last_run != b.last_run {
+            if a.last_run > b.last_run { Ordering.Less } else { Ordering.Greater }
+        } else {
+            a.key.cmp(b.key)
+        }
+    })
+    let out: Vec<Ranked> = []
+    for i in 0..std.num.min(limit, order.len()) {
+        let key = order[i].key.clone()
+        let item = Ranked { key: key.clone(), score: order[i].score }
+        if board.tallies.get_view(key.clone()) is .Some(t) {
+            item.runs = t.runs
+            item.runs_here = t.runs_here
+            item.last_run = .Some(t.last_run)
+            item.last_exit_code = t.last_exit_code
+            if t.runs_here > 0 {
+                item.why.push("used here")
+            } else if t.project_runs > 0 {
+                item.why.push("used in this project")
+            } else if t.kind_runs > 0 {
+                if context.project_kind is .Some(kind) {
+                    item.why.push("used in a $kind project")
+                }
+            }
+        }
+        if board.reasons.get_cloned(key) is .Some(lines) {
+            for line in lines {
+                item.why.push(line.clone())
+            }
+        }
+        out.push(move item)
+    }
+    out
+}
