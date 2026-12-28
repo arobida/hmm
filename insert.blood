@@ -1,0 +1,105 @@
+/// Where at the prompt a path may be inserted, ported from smcli's `shell_quoting.rs`. A path
+/// inside an open quote, a here-document, a backtick or arithmetic could run code.
+/// `quote_word` in `parse.blood` does the quoting.
+namespace hmm
+
+@derive(Copy, Eq)
+priv enum InsertFrame {
+    Command
+    Single
+    Double
+    DollarSingle
+    Backtick
+    Brace
+}
+
+/// Whether a quoted word typed after `before` is read by `shell` as a word of its own.
+pub fn insertable(before: str, shell: str) -> bool {
+    let fish = shell == "fish"
+    // shortcut: reject here-doc syntax; parse delimiters if insertion there is needed.
+    let flat = before.replace("\\\n", "")
+    if !fish && flat.contains("<<") { return false }
+    // Bash evaluates arithmetic after these, so a path there could run code.
+    if flat.contains("((") || flat.contains(r#"$["#) { return false }
+    let brackets: u64 = 0
+    let stack: Vec<InsertFrame> = [.Command]
+    let skip = false
+    let n = before.len()
+    // Bytes are enough: every character that matters is ASCII.
+    for i in 0..n {
+        if skip {
+            skip = false
+            continue
+        }
+        let c = before.byte(i)
+        let next: u8 = if i + 1 < n { before.byte(i + 1) } else { 0 }
+        let has_next = i + 1 < n
+        let top = stack[stack.len() - 1]
+        match top {
+            .Command | .Brace => {
+                if c == '\\' {
+                    if !has_next { return false }
+                    skip = true
+                } else if c == '\'' {
+                    stack.push(.Single)
+                } else if c == '"' {
+                    stack.push(.Double)
+                } else if c == '`' && !fish {
+                    stack.push(.Backtick)
+                } else if c == '$' && next == '\'' && !fish {
+                    stack.push(.DollarSingle)
+                    skip = true
+                } else if c == '$' && next == '(' {
+                    stack.push(.Command)
+                    skip = true
+                } else if c == '$' && next == '{' && !fish {
+                    stack.push(.Brace)
+                    skip = true
+                } else if c == '[' {
+                    brackets += 1
+                } else if c == ']' {
+                    if brackets > 0 { brackets -= 1 }
+                } else if c == '(' {
+                    stack.push(.Command)
+                } else if (c == ')' && stack.len() > 1 && top == .Command) || (c == '}' && top == .Brace) {
+                    let _ = stack.pop() catch { NotFound { .. } => .Command }
+                }
+            },
+            .Single | .DollarSingle => {
+                if c == '\\' && has_next && (fish || top == .DollarSingle) {
+                    skip = true
+                } else if c == '\'' {
+                    let _ = stack.pop() catch { NotFound { .. } => .Command }
+                }
+            },
+            .Double => {
+                if c == '\\' && has_next {
+                    skip = true
+                } else if c == '"' {
+                    let _ = stack.pop() catch { NotFound { .. } => .Command }
+                } else if c == '$' && next == '(' {
+                    stack.push(.Command)
+                    skip = true
+                } else if c == '`' && !fish {
+                    stack.push(.Backtick)
+                } else if c == '$' && next == '{' && !fish {
+                    stack.push(.Brace)
+                    skip = true
+                }
+            },
+            .Backtick => {
+                if c == '\\' && has_next {
+                    skip = true
+                } else if c == '`' {
+                    let _ = stack.pop() catch { NotFound { .. } => .Command }
+                }
+            },
+        }
+    }
+    brackets == 0 && stack[stack.len() - 1] == .Command && !stack.contains(.Backtick)
+}
+
+/// A name with a substitution inside could run code when evaluated as arithmetic.
+pub fn insertable_name(name: str) -> bool {
+    !name.contains(r#"$("#) && !name.contains("`")
+}

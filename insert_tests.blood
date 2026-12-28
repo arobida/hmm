@@ -1,0 +1,26 @@
+namespace hmm
+
+test "insert rejects open quotes and escapes" {
+    assert(!insertable("echo \"", "zsh"))
+    assert(insertable(r#"echo "$("#, "zsh"))
+    assert(!insertable(r#"echo `$("#, "zsh"))
+    assert(!insertable("echo \\", "fish"))
+    assert(quote_word("-foo", "zsh") == "./-foo")
+    assert(quote_word("a'b", "bash") == r"'a'\''b'")
+    assert(quote_word("a\nb", "bash") == r"$'a\nb'")
+    assert(quote_word("a b", "fish") == "'a b'")
+    assert(quote_word("a\nb", "fish") == r"'a'\n'b'")
+}
+
+test "insert rejects arithmetic" {
+    for s in [r#"echo $(( 1 + "#, "(( x + ", r#"echo $[1 + "#, "a[1+", r#"a=(7); echo ${a[1+("#, "[[ 1 -eq "] {
+        assert(!insertable(s, "bash"))
+    }
+    assert(insertable("ls [ab]* ", "bash"))
+}
+
+test "insert rejects names with substitutions" {
+    assert(insertable_name("a b.txt"))
+    assert(!insertable_name(r#"a$(x)"#))
+    assert(!insertable_name(r#"a`x`"#))
+}

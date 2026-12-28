@@ -1,0 +1,8 @@
+namespace hmm
+
+test "screen leaves one line to the shell" {
+    assert(screen_rows(12, 24) == 12)
+    assert(screen_rows(12, 6) == 5)
+    assert(screen_rows(12, 1) == 1)
+    assert(screen_rows(12, 0) == 1)
+}

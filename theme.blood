@@ -1,0 +1,276 @@
+/// The inline Evangelion frame: pure drawing. Palettes and the loading bar come from `termup`.
+/// No background is painted except the title plate, the current tab and the cursor row.
+namespace hmm
+
+/// Exact 24-bit colours, the terminal's own colours, or none (`NO_COLOR`).
+@derive(Copy, Eq)
+pub enum Colors {
+    Exact
+    Terminal
+    Plain
+}
+
+@derive(Copy)
+pub struct Palette {
+    accent: ui.tokens.PackedColor
+    accent_ink: ui.tokens.PackedColor
+    muted: ui.tokens.PackedColor
+    /// A terminal has no slot that is always readable for muted text, so it is dimmed instead.
+    dims: bool
+}
+
+/// `ink` is always the terminal's own, so that light terminals stay readable.
+pub fn palette(colors: Colors) -> Palette {
+    match colors {
+        .Exact => Palette { accent: ui.tokens.PackedColor.hex(0xf08724), accent_ink: ui.tokens.PackedColor.hex(0x060405), muted: ui.tokens.PackedColor.hex(0x9b928b), dims: false },
+        .Terminal => Palette { accent: ui.tokens.PackedColor.ansi(3), accent_ink: ui.tokens.PackedColor.ansi(0), muted: ui.tokens.PackedColor.default(), dims: true },
+        .Plain => Palette { accent: ui.tokens.PackedColor.default(), accent_ink: ui.tokens.PackedColor.default(), muted: ui.tokens.PackedColor.default(), dims: true },
+    }
+}
+
+priv fn colors_for(no_color: bool, truecolor: bool) -> Colors {
+    if no_color { .Plain } else if truecolor { .Exact } else { .Terminal }
+}
+
+pub struct Item {
+    text: str
+    /// Age, directory or source, at the right; dropped first when space is short.
+    detail: str = ""
+    /// Matched byte ranges of `text`.
+    matches: Vec<(u64, u64)> = []
+    /// A shape that shows the row's state without colour, e.g. `x` for a failed command.
+    mark: str = " "
+}
+
+pub struct Hint {
+    key: str
+    label: str
+}
+
+pub struct Panel {
+    number: str = "01"
+    title: str
+    japanese: str
+    tabs: Vec<str> = []
+    tab: u64 = 0
+    query: str = ""
+    items: Vec<Item> = []
+    cursor: u64 = 0
+    /// How many commands there are, before the query.
+    total: u64 = 0
+    /// Still loading: a moving bar.
+    busy: bool = false
+    hints: Vec<Hint> = []
+}
+
+pub struct Span {
+    text: str
+    style: tui.Style
+}
+
+pub fn line_text(line: Vec<Span>) -> str {
+    let out = ""
+    for span in line { out.push(span.text) }
+    out
+}
+
+/// Stored text as one safe line: no escape sequences, controls, newlines or bidi characters.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn text_width(s: str) -> u64 { ui.tokens.str_width_with(s, .Unicode) }
+
+/// The longest start of `s` that takes at most `width` cells.
+pub fn fit(s: str, width: u64) -> str {
+    let end: u64 = 0
+    let used: u64 = 0
+    // Zero-width characters add no cells, so the length is bounded too.
+    let taken: u64 = 0
+    for c in s.chars() {
+        let next = ui.tokens.scalar_width(c)
+        if used + next > width || taken >= width * 4 { break }
+        used += next
+        taken += 1
+        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    s[0..end].clone()
+}
+
+/// `fit`, with `…` when something was cut.
+pub fn cut(s: str, width: u64) -> str {
+    let whole = fit(s, width)
+    if whole.len() == s.len() || width == 0 { return whole }
+    let out = fit(s, width - 1)
+    out.push("…")
+    out
+}
+
+priv fn put(mut line: Vec<Span>, mut left: u64, text: str, style: tui.Style) {
+    let part = fit(text, left)
+    if part.is_empty() { return }
+    left -= text_width(part)
+    line.push(Span { text: move part, style })
+}
+
+priv fn pad(mut line: Vec<Span>, mut left: u64, cells: u64, style: tui.Style) {
+    let n = std.num.min(cells, left)
+    if n == 0 { return }
+    let text = ""
+    for _i in 0..n { text.push(" ") }
+    left -= n
+    line.push(Span { text: move text, style })
+}
+
+priv fn muted(c: Palette) -> tui.Style { tui.Style { foreground: c.muted, dim: c.dims } }
+
+priv fn plate(c: Palette, colors: Colors) -> tui.Style {
+    if colors == .Plain {
+        tui.Style { reverse: true, bold: true }
+    } else {
+        tui.Style { foreground: c.accent_ink, background: c.accent, bold: true }
+    }
+}
+
+priv fn head(f: Panel, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
+    let line: Vec<Span> = []
+    let left = width
+    put(mut line, mut left, " ${f.number} ${f.title.upper()} ", plate(c, colors))
+    let count = "${f.items.len()}/${f.total}"
+    let room = text_width(count) + 1
+    let tabs_width: u64 = 0
+    for i in 0..f.tabs.len() { tabs_width += text_width(f.tabs[i]) + 3 }
+    // The Japanese name goes before the tabs do.
+    if text_width(f.japanese) + 1 + tabs_width + room <= left {
+        put(mut line, mut left, " ${f.japanese}", muted(c))
+    }
+    if tabs_width + room <= left {
+        for i in 0..f.tabs.len() {
+            pad(mut line, mut left, 1, tui.Style {})
+            let name = f.tabs[i].upper()
+            if i == f.tab {
+                put(mut line, mut left, "[$name]", plate(c, colors))
+            } else {
+                put(mut line, mut left, " $name ", muted(c))
+            }
+        }
+    } else if f.tab < f.tabs.len() && text_width(f.tabs[f.tab]) + 3 + room <= left {
+        put(mut line, mut left, " [${f.tabs[f.tab].upper()}]", tui.Style { foreground: c.accent, bold: true })
+    }
+    if room <= left {
+        pad(mut line, mut left, left - room, tui.Style {})
+        put(mut line, mut left, " $count", muted(c))
+    }
+    line
+}
+
+/// The end of a long query stays visible.
+priv fn query_line(query: str, width: u64, c: Palette) -> Vec<Span> {
+    let line: Vec<Span> = []
+    let left = width
+    put(mut line, mut left, "> ", tui.Style { foreground: c.accent, bold: true })
+    let shown = clean(query)
+    while !shown.is_empty() && text_width(shown) + 1 > left {
+        let next: u64 = 1
+        while !shown.is_char_boundary(next) { next += 1 }
+        shown = shown[next..shown.len()].clone()
+    }
+    put(mut line, mut left, shown, tui.Style { bold: true })
+    put(mut line, mut left, "▏", tui.Style { foreground: c.accent })
+    line
+}
+
+priv fn row(item: Item, current: bool, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
+    let base = if current { plate(c, colors) } else { tui.Style {} }
+    let hit = if current || colors == .Plain {
+        tui.Style { foreground: base.foreground, background: base.background, reverse: base.reverse, underline: true, bold: true }
+    } else {
+        tui.Style { foreground: c.accent, bold: true }
+    }
+    let quiet = if current { base } else { muted(c) }
+    let line: Vec<Span> = []
+    let left = width
+    let mark = fit(clean(item.mark), 1)
+    put(mut line, mut left, if current { "▶" } else { " " }, base)
+    put(mut line, mut left, if mark.is_empty() { " " } else { mark.clone() }, base)
+    put(mut line, mut left, " ", base)
+    let detail = clean(item.detail)
+    let whole = clean(item.text)
+    let with_detail = !detail.is_empty() && text_width(whole) + text_width(detail) + 3 <= left
+    let room = if with_detail { left - text_width(detail) - 3 } else if left > 0 { left - 1 } else { 0 }
+    let shown = cut(whole, room)
+    // Ranges are bytes of the stored text, so they apply only when cleaning changed nothing.
+    let at: u64 = 0
+    if whole == item.text {
+        let kept = if shown.len() == whole.len() { shown.len() } else if shown.len() >= 3 { shown.len() - 3 } else { 0 }
+        for (lo, hi) in item.matches {
+            if lo < at || hi <= lo || hi > kept || !shown.is_char_boundary(lo) || !shown.is_char_boundary(hi) { continue }
+            put(mut line, mut left, shown[at..lo].clone(), base)
+            put(mut line, mut left, shown[lo..hi].clone(), hit)
+            at = hi
+        }
+    }
+    put(mut line, mut left, shown[at..shown.len()].clone(), base)
+    if with_detail {
+        pad(mut line, mut left, left - text_width(detail) - 1, base)
+        put(mut line, mut left, detail, quiet)
+    }
+    if current { pad(mut line, mut left, left, base) }
+    line
+}
+
+/// `termup`'s segments, running left to right one step a beat.
+priv fn loading(beat: u64, width: u64, c: Palette) -> Vec<Span> {
+    let line: Vec<Span> = []
+    let left = width
+    let bar = ""
+    for x in 0..12u64 { bar.push(if (x + 6 - beat % 6) % 6 < 3 { "▰" } else { "▱" }) }
+    put(mut line, mut left, "   ", tui.Style {})
+    put(mut line, mut left, bar, tui.Style { foreground: c.accent })
+    put(mut line, mut left, " LOADING 読込中", muted(c))
+    line
+}
+
+priv fn foot(hints: Vec<Hint>, width: u64, c: Palette) -> Vec<Span> {
+    let line: Vec<Span> = []
+    let left = width
+    for hint in hints {
+        let label = hint.label.upper()
+        if text_width(hint.key) + text_width(label) + 3 > left { break }
+        put(mut line, mut left, " ${hint.key}", tui.Style { foreground: c.accent, bold: true })
+        put(mut line, mut left, " $label ", muted(c))
+    }
+    line
+}
+
+/// List rows in a frame `height` lines high: under 3 lines the head goes, under 5 the foot.
+pub fn list_rows(height: u64) -> u64 {
+    let chrome: u64 = 1 + if height >= 3 { 1 } else { 0 } + if height >= 5 { 1 } else { 0 }
+    if height > chrome { height - chrome } else { 0 }
+}
+
+/// At most `height` lines of at most `width` cells. `beat` moves the loading bar.
+pub fn frame(f: Panel, width: u64, height: u64, colors: Colors, beat: u64) -> Vec<Vec<Span>> {
+    let c = palette(colors)
+    let out: Vec<Vec<Span>> = []
+    if height == 0 { return out }
+    if height >= 3 { out.push(head(f, width, c, colors)) }
+    out.push(query_line(f.query, width, c))
+    let rows = list_rows(height)
+    let end = if f.busy && rows > 0 { rows - 1 } else { rows }
+    // The cursor row stays in view: the list scrolls once the cursor passes its end.
+    let top = if end > 0 && f.cursor >= end { f.cursor - end + 1 } else { 0 }
+    for i in 0..end {
+        let at = top + i
+        if at < f.items.len() {
+            out.push(row(f.items[at], at == f.cursor, width, c, colors))
+        } else {
+            out.push([])
+        }
+    }
+    if f.busy && rows > 0 { out.push(loading(beat, width, c)) }
+    if height >= 5 { out.push(foot(f.hints, width, c)) }
+    out
+}

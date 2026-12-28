@@ -1,0 +1,81 @@
+namespace hmm
+
+priv fn theme_sample(busy: bool) -> Panel {
+    let items: Vec<Item> = [
+        Item { text: "git status", detail: "2m ~/Dev/hmm", matches: [(0u64, 3u64)] },
+        Item { text: "cargo test --workspace --all-features -- --nocapture --test-threads 1", detail: "1h ~/Dev/smcli", mark: "x" },
+        Item { text: "echo 漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字" },
+        Item { text: "printf 'e\u{301}e\u{301}'\n\u{1b}[31mred\u{202e}txt", detail: "tldr" },
+    ]
+    Panel {
+        title: "history", japanese: "履歴", tabs: ["history", "suggest", "tldr"], query: "git",
+        items: move items, total: 340, busy,
+        hints: [Hint { key: "↑↓", label: "move" }, Hint { key: "⏎", label: "insert" }, Hint { key: "TAB", label: "mode" }, Hint { key: "ESC", label: "cancel" }],
+    }
+}
+
+priv fn theme_text(lines: Vec<Vec<Span>>) -> str {
+    let out = ""
+    for line in lines {
+        out.push(line_text(line))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn theme_check(width: u64, height: u64) {
+    for colors in [Colors.Exact, Colors.Terminal, Colors.Plain] {
+        let f = theme_sample(true)
+        let lines = frame(f, width, height, colors, 0)
+        assert(lines.len() == height)
+        for i in 0..lines.len() {
+            assert(text_width(line_text(lines[i])) <= width)
+            for span in lines[i] {
+                assert(!terminal.has_term_hazard(span.text))
+                if colors == .Plain { assert span.style.foreground.is_default() && span.style.background.is_default() }
+            }
+        }
+        let text = theme_text(lines)
+        assert(text.contains(" 01 HISTORY ") && text.contains("▶  git status") && text.contains("4/340"))
+        assert(text.contains("[HISTORY]") && text.contains("LOADING") && text.contains(" x ") && text.contains("ESC") == (width >= 80))
+    }
+}
+
+test "theme frame 80x24" {
+    theme_check(80, 24)
+    let text = theme_text(frame(theme_sample(false), 80, 24, .Exact, 0))
+    assert(text.contains("履歴") && text.contains("2m ~/Dev/hmm"))
+}
+
+test "theme frame 40x12" {
+    theme_check(40, 12)
+    let text = theme_text(frame(theme_sample(false), 40, 12, .Plain, 0))
+    // The long row drops its detail and is cut.
+    assert(!text.contains("smcli") && text.contains("…"))
+}
+
+test "theme short frames drop the foot then the head" {
+    for height in 1..=9u64 {
+        let lines = frame(theme_sample(false), 40, height, .Terminal, 0)
+        assert(lines.len() == height)
+        let text = theme_text(lines)
+        assert(text.contains("> git"))
+        assert(text.contains("HISTORY") == (height >= 3))
+        assert(text.contains("MOVE") == (height >= 5))
+    }
+}
+
+test "theme cursor scrolls into view" {
+    let f = theme_sample(false)
+    f.cursor = 3
+    let text = theme_text(frame(f, 80, 5, .Plain, 0))
+    assert(text.contains("▶  printf") && !text.contains("git status"))
+}
+
+test "theme text is cleaned and cut by cells" {
+    let dirty = clean("a\u{1b}]0;t\u{7}b\nc\u{202e}d\u{2066}e\u{7f}")
+    assert(!terminal.has_term_hazard(dirty) && !dirty.contains("\n") && !dirty.contains("\u{202e}"))
+    assert(cut("漢字漢字", 5) == "漢字…")
+    assert(cut("e\u{301}e\u{301}", 2) == "e\u{301}e\u{301}")
+    assert(cut("abc", 0) == "")
+}

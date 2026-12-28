@@ -1,0 +1,165 @@
+/// The terminal session of an inline screen. It draws on `/dev/tty`, so stdout stays free for the
+/// result. Every exit erases its own rows and restores the terminal: a key, an error or a trap,
+/// and SIGINT, SIGTERM and SIGHUP, which the runtime's exit cleanup handles.
+namespace hmm
+
+pub enum Input<M> {
+    /// A key or a paste.
+    Term(terminal.Event)
+    /// What a background task put in the inbox.
+    Data(M)
+}
+
+@derive(Copy, Eq)
+pub enum Flow {
+    Stay
+    Done
+    Cancel
+}
+
+@derive(Copy, Eq)
+pub enum ScreenEnd {
+    Done
+    Cancelled
+    NoTerminal
+}
+
+/// Back to the saved top left of the inline rows, and erase from there down. The host's own
+/// inline teardown leaves the rows on screen and ends below them.
+priv const SCREEN_ERASE: str = "\x1b8\x1b[0m\r\x1b[J"
+/// The exit cleanup property that `terminal` keeps its inline teardown in, which this replaces.
+priv const SCREEN_INLINE_PROP: i32 = 4
+priv const SCREEN_BEAT_MS: u64 = 125
+
+/// One line is left to the shell, so that leaving never scrolls the frame into the scrollback.
+pub fn screen_rows(want: u16, terminal_rows: u16) -> u16 {
+    std.num.max<u16>(1, std.num.min<u16>(want, if terminal_rows > 1 { terminal_rows - 1 } else { 1 }))
+}
+
+/// Whether macOS is set to reduce motion. Elsewhere `defaults` is missing, which means no.
+priv fn motion_reduced() -> bool needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/defaults")
+    command.args = ["read", "com.apple.universalaccess", "reduceMotion"]
+    command.stdout = .Capture
+    command.stderr = .Null
+    command.timeout_ns = 1_000_000_000
+    let output = std.sys.Process.run_status(command) catch { std.sys.IoError {} => return false }
+    output.stdout.trim() == "1"
+}
+
+/// Registers the erase as the inline teardown, so that closing the host, a signal and a trap all
+/// run it. It writes nothing now.
+// shortcut: after an outside SIGTSTP the rows are not reserved again; Ctrl-Z is only a key here.
+priv fn screen_erase_on_exit(fd: i32) needs { std.os.Libc } {
+    let erase = std.bytes.of_str(SCREEN_ERASE)
+    let _ = std.os.term_exit_set_prop_for(fd, SCREEN_INLINE_PROP, 1, b"", erase.view_of())
+}
+
+priv fn screen_paint(lines: Vec<Vec<Span>>, mut v: tui.View<u8>) {
+    v.col(tui.Box {}) { mut v =>
+        for line in lines {
+            if line.is_empty() {
+                v.text(" ")
+            } else {
+                v.rich(tui.TextOptions {}) { mut v =>
+                    for span in line { v.span(span.text, span.style) }
+                }
+            }
+        }
+    }
+}
+
+/// Runs a screen of at most `rows` lines until `handle` ends it or Ctrl-C does. A background task
+/// pushes into `inbox` and then wakes `wake`. The caller reads the result from its `state`.
+pub fn run_screen<S, M: std.Storable>(mut state: S, rows: u16, view: (S) -> Panel, handle: (mut S, move Input<M>) -> Flow, inbox: std.sync.Shared<std.sync.Mutex<Vec<M>>>, wake: terminal.WakeChannel) -> ScreenEnd needs { std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let owned = std.os.open("/dev/tty", std.os.O_RDWR, 0) catch { std.os.Errno { .. } => return .NoTerminal }
+    let fd = std.os.Fd.borrow(owned).raw_fd()
+    let end = screen_session(mut state, rows, view, handle, inbox, wake, fd)
+    std.os.close(move owned) catch { std.os.Errno { .. } => return end }
+    end
+}
+
+priv fn screen_session<S, M: std.Storable>(mut state: S, rows: u16, view: (S) -> Panel, handle: (mut S, move Input<M>) -> Flow, inbox: std.sync.Shared<std.sync.Mutex<Vec<M>>>, wake: terminal.WakeChannel, fd: i32) -> ScreenEnd needs { std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let probe = terminal.Host.from_fds(fd, fd)
+    let size = probe.size()
+    let _ = terminal.Host.close(move probe)
+    let cols = if size.ws_col > 0 { size.ws_col } else { 80 }
+    let lines_now = if size.ws_row > 0 { size.ws_row } else { 24 }
+    let height = screen_rows(rows, lines_now)
+    let caps = terminal.caps_from_env()
+    let no_color = !(std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let colors = colors_for(no_color, caps.color == .Truecolor)
+    let config = tui.RunConfig { title: "", alt_screen: false, inline_rows: height, mouse: false, kitty: false, probes: false }
+    let rt = tui.Runtime.new<u8>(cols, height, ui.tokens.Theme.Dark, caps, config)
+    // tui's own theme paints a background; this one sets nothing.
+    rt.set_theme(tui.Theme { depth: caps.color })
+    let host = terminal.host_open_fds(fd, fd, terminal.HostOptions { mouse: false, kitty: false, probes: false, inline: height })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        return .NoTerminal
+    }
+    screen_erase_on_exit(fd)
+    let start = host.now()
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    // Asked only when something first moves.
+    let still: Option<bool> = if no_color { .Some(true) } else { .None }
+    let end = ScreenEnd.NoTerminal
+    let open = true
+    while open {
+        let now = host.size()
+        if now.ws_col > 0 && now.ws_row > 0 && (now.ws_col != cols || now.ws_row != lines_now) {
+            cols = now.ws_col
+            lines_now = now.ws_row
+            height = screen_rows(rows, lines_now)
+            rt.resize(cols, height)
+        }
+        let news = std.sync.Shared.with_mutex(inbox) { mut n => std.mem.take(mut n) }
+        for msg in move news {
+            let flow = handle(mut state, .Data(move msg))
+            if flow != .Stay {
+                end = if flow == .Done { .Done } else { .Cancelled }
+                open = false
+                break
+            }
+        }
+        if !open { break }
+        let panel = view(state)
+        if panel.busy && still.is_none() { still = .Some(motion_reduced()) }
+        let moving = panel.busy && !(still ?? true)
+        let time = host.now()
+        let beat = if moving { (time - start) / (SCREEN_BEAT_MS * 1_000_000) } else { 0 }
+        let lines = frame(panel, cols.to_u64(), height.to_u64(), colors, beat)
+        rt.paint_with_canvas(time, { mut v => screen_paint(lines, mut v) }, { _, _, _ => {} })
+        let _ = rt.commit()
+        if !rt.flush(mut host) { break }
+        // A resize makes the host register its own teardown again.
+        screen_erase_on_exit(fd)
+        let next = time + if moving { SCREEN_BEAT_MS * 1_000_000 } else { 1_000_000_000 }
+        if rt.poll_host(mut host, wake, rt.keys.wait_deadline(next), mut scratch) < 0 { break }
+        events.clear()
+        rt.step_bytes(b"", host.now(), mut events)
+        for event in events {
+            let flow = if event is terminal.Event.Key { code, mods, kind, .. } {
+                if kind == terminal.KEY_RELEASE {
+                    Flow.Stay
+                } else if code == 99 && mods & 4 != 0 {
+                    Flow.Cancel
+                } else {
+                    handle(mut state, .Term(event))
+                }
+            } else if event is terminal.Event.Paste { .. } {
+                handle(mut state, .Term(event))
+            } else {
+                Flow.Stay
+            }
+            if flow != .Stay {
+                end = if flow == .Done { .Done } else { .Cancelled }
+                open = false
+                break
+            }
+        }
+    }
+    let _ = terminal.Host.close(move host)
+    end
+}
