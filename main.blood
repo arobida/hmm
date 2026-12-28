@@ -6,11 +6,15 @@ priv const VERSION: str = "0.1.0"
 priv extern service Accounts {
     fn uid() -> u32 = "getuid"
     fn name_of(uid: u32, nouser: i32) -> Option<std.ffi.CStr> = "user_from_uid"
+    fn isatty(fd: i32) -> i32 = "isatty"
 }
 
 priv enum CliError {
     SameDatabase,
     BadTime { value: str },
+    BadKeys,
+    NotATerminal,
+    NoTerminal,
 }
 
 /// The user smcli records runs under: the account name, else $USER.
@@ -94,6 +98,20 @@ priv fn run_record(shell: str, session: str, directory: str, exit_code: str, pip
     defer bsqlite.Database.close(move db)
     let _ = insert_command(mut db, entry)?
     0
+}
+
+priv fn run_shell_init(shell: str) needs { std.sys.Host } fails { std.sys.IoError, ConfigError, ShellError } {
+    // A broken config must not stop the hooks: only the keys are left out.
+    let config = load_settings() catch {
+        ConfigError.Malformed { path, field, .. } => {
+            std.sys.Stdio.eprintln(escape_controls("hmm: no keys bound: bad config '$path': field '$field'"))
+            Config {}
+        },
+        _ => ?,
+    }
+    let database = database_path()?
+    let state = std.path.parent(database) catch { NotFound => "." }
+    write(shell_init(shell, std.sys.Process.self_path()?, config, state)?)?
 }
 
 priv fn run_history(json: bool, limit: Option<u64>) needs { std.sys.Host } fails { std.sys.IoError, ConfigError, bsqlite.Error, StoreError } {
@@ -262,17 +280,23 @@ priv fn when(value: Option<str>, now: f64) -> Option<f64> fails { CliError } {
     .Some(at)
 }
 
-priv fn load_engine(config: Config) -> Engine needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ConfigError } {
+/// Where the models are, or `None` when there is no folder for their cache.
+priv fn model_dirs(config: Config) -> Option<Models> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ConfigError } {
     let cache = cache_dir()?
     let dense = dense_model_dir(config, std.sys.Process.self_path()?)?
     // Without a folder for the cache, the models are of no use.
     try { make_private_dir(cache)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln(escape_controls("hmm: keyword matches only: cannot create $cache: $kind"))
-            return Engine.keywords_only(cache)
+            return .None
         },
     }
-    Engine.load(cache, dense, sparse_model_dir())
+    .Some(Models { cache: move cache, dense_dir: move dense, sparse_dir: sparse_model_dir() })
+}
+
+priv fn load_engine(config: Config) -> Engine needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, ConfigError } {
+    let .Some(m) = model_dirs(config)? else { return Engine.keywords_only(cache_dir()?) }
+    Engine.load(m.cache, m.dense_dir, m.sparse_dir)
 }
 
 priv fn warn(notice: Option<str>) needs { std.sys.Stdio } {
@@ -281,7 +305,7 @@ priv fn warn(notice: Option<str>) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_search(move action: Action) needs { std.sys.Host, Accounts } fails { std.sys.IoError, ConfigError, CliError, RankError, bsqlite.Error, StoreError } {
+priv fn run_search(move action: Action) needs { std.sys.Host, Accounts, std.tasks.Tasks } fails { std.sys.IoError, ConfigError, CliError, RankError, bsqlite.Error, StoreError } {
     let .Search { query, program, subcommand, since, before, min_runs, author, dir, flag, limit, json } = move action else { return }
     let now = epoch_now()
     let filter = SearchFilter { program, subcommand, since: when(since, now)?, before: when(before, now)?, min_runs, author, directory: move dir, flag }
@@ -289,11 +313,10 @@ priv fn run_search(move action: Action) needs { std.sys.Host, Accounts } fails {
     let found: Vec<SearchHit> = []
     if std.sys.Fs.exists(database_path()?)? {
         // An empty query only lists, so it needs no model.
-        let engine = if std.text.split_whitespace(query).is_empty() { Engine.keywords_only(cache_dir()?) } else { load_engine(load_settings()?)? }
-        warn(engine.notice)
+        let models = if std.text.split_whitespace(query).is_empty() { Option<Models>.None } else { model_dirs(load_settings()?)? }
         let db = open_history()?
         defer bsqlite.Database.close(move db)
-        found = search(mut db, SearchRequest {
+        let request = SearchRequest {
             query: query.clone(),
             filter: move filter,
             limit,
@@ -303,7 +326,14 @@ priv fn run_search(move action: Action) needs { std.sys.Host, Accounts } fails {
             session: std.sys.Env.var("HMM_SESSION"),
             path: std.sys.Env.var("PATH"),
             off: move off,
-        }, engine)?
+        }
+        if models is .Some(m) {
+            let (hits, notice) = search_loading(mut db, request, m)?
+            warn(notice)
+            found = hits
+        } else {
+            found = search(mut db, request, Engine.keywords_only(cache_dir()?))?
+        }
     }
     if json {
         write(search_json(found))?
@@ -434,12 +464,131 @@ priv fn run_health(json: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
     if ok { 0 } else { 1 }
 }
 
-priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError, RankError } {
+priv fn home_folder() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+/// The exit status is smcli's: 0 with the choice on stdout, 1 when the history picker is
+/// cancelled, and 0 with no output when the examples are cancelled. 13 is an example chosen
+/// inside the history picker: the shell then puts the cursor on its first `@`.
+priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, ConfigError, CliError, bsqlite.Error, StoreError, RankError } {
+    let config = load_settings()?
+    let examples = mode == "tldr"
+    let line = ""
+    let query = words.clone()
+    if examples {
+        line = std.sys.Env.var("HMM_LBUFFER") ?? ""
+        if query.is_empty() { query = (std.sys.Env.var("HMM_TLDR_QUERY") ?? "").trim().clone() }
+    }
+    let database = database_path()?
+    let first: Vec<PickRow> = []
+    if !examples && std.sys.Fs.exists(database)? {
+        let db = open_history()?
+        defer bsqlite.Database.close(move db)
+        first = pick_history(mut db, .Some(PICK_FIRST))?
+    }
+    let cache = cache_dir()?
+    // Without a folder for the cache, only the models are of no use.
+    try { make_private_dir(cache)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(escape_controls("hmm: cannot create $cache: $kind")),
+    }
+    let directory = working_directory(.None)?
+    let now = epoch_now()
+    let binary = std.sys.Process.self_path()?
+    let setup = PickSetup {
+        database: database.clone(),
+        dense_dir: dense_model_dir(config, binary)?,
+        sparse_dir: sparse_model_dir(),
+        cache: move cache,
+        binary: move binary,
+        directory: directory.clone(),
+        user: user_name(),
+        session: std.sys.Env.var("HMM_SESSION"),
+        path: std.sys.Env.var("PATH"),
+        off: parse_ranking_off(std.sys.Env.var("HMM_RANKING_OFF") ?? "")?,
+        now,
+        line: move line,
+    }
+    let start: PickMode = if examples { .Examples } else if mode == "suggest" { .Suggest } else { .History }
+    let home = home_folder()
+    let (end, chosen) = run_pick(setup, start, query, move first, home)
+    if end == .NoTerminal { fail CliError.NoTerminal }
+    let .Some(picked) = move chosen else { return if examples { 0 } else { 1 } }
+    write("${picked.text}\n")?
+    if picked.mode == .Examples { return if examples { 0 } else { 13 } }
+    // The choice is already printed; a failure to learn from it must not undo that.
+    try {
+        let filter = filter_of(load_settings()?)?
+        let db = open_history()?
+        defer bsqlite.Database.close(move db)
+        let _ = record_pick(mut db, picked, directory, filter, now)?
+    } catch {
+        _ => std.sys.Stdio.eprintln("hmm: the choice was not remembered"),
+    }
+    0
+}
+
+priv fn ask_yes(question: str, current: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    write("$question ${if current { "[Y/n]" } else { "[y/N]" }} ")?
+    // A terminal gives one whole line to a read.
+    let line = std.bytes.Bytes.with_capacity(256)
+    let _ = std.sys.Stdio.read_in(mut line)?
+    let text = std.text.ascii_lower_str(std.bytes.Bytes.to_str(line)?.trim().clone())
+    if text.is_empty() { current } else { text == "y" || text == "yes" }
+}
+
+priv fn choose_keys(mut config: Config) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    config.up_key = ask_yes("Open history with Up?", config.up_key)?
+    config.ctrl_r_key = ask_yes("Open history with Ctrl-R?", config.ctrl_r_key)?
+    config.left_key = ask_yes("Open history with Left on an empty line?", config.left_key)?
+    config.right_key = ask_yes("Open suggestions with Right on an empty line?", config.right_key)?
+    config.ctrl_o_key = ask_yes("Open command examples with Ctrl-O?", config.ctrl_o_key)?
+}
+
+priv fn run_init(keys: Option<str>, potion: Option<str>) needs { std.sys.Host, Accounts } fails { std.sys.IoError, std.Malformed, ConfigError, CliError } {
+    let path = config_path()?
+    let config = load_config(path)?
+    let asked = keys == .Some("") || (keys.is_none() && potion.is_none() && Accounts.isatty(0) == 1)
+    let changed = false
+    if keys is .Some(list) && !list.is_empty() {
+        if !set_keys(mut config, list) { fail CliError.BadKeys }
+        changed = true
+    } else if asked {
+        if Accounts.isatty(0) != 1 { fail CliError.NotATerminal }
+        choose_keys(mut config)?
+        changed = true
+    }
+    if potion is .Some(dir) {
+        config.potion_path = if dir.is_empty() { .None } else if std.sys.Fs.exists(dir)? { .Some(std.sys.Fs.resolve(dir)?) } else { .Some(dir.clone()) }
+        changed = true
+    }
+    if changed {
+        save_config(path, config)?
+        write("Saved ${escape_controls(path)}.\n")?
+    }
+    if config.ctrl_t_key || config.ctrl_g_key {
+        write("Ctrl-T and Ctrl-G stay unbound until hmm can search files.\n")?
+    }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let parts = shell.split("/")
+    let name = parts.get_cloned(parts.len() - 1) ?? ""
+    let binary = posix_quote(std.sys.Process.self_path()?)
+    let (file, line) = if name == "fish" {
+        ("~/.config/fish/config.fish", "$binary shell-init fish | source")
+    } else if name == "bash" {
+        ("~/.bashrc", "eval \"$($binary shell-init bash)\"")
+    } else {
+        ("~/.zshrc", "eval \"$($binary shell-init zsh)\"")
+    }
+    write("Add this line to $file if it is not there (hmm never edits it):\n  $line\n")?
+}
+
+priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError, RankError } {
     match action {
         .Help { topic } => write(help_text(topic))?,
         .Version => write("hmm $VERSION\n")?,
         .Record { shell, session, directory, exit_code, pipestatus, started_at, ended_at } => return run_record(shell, session, directory, exit_code, pipestatus, started_at, ended_at)?,
-        .ShellInit { shell } => write(shell_init(shell, std.sys.Process.self_path()?)?)?,
+        .ShellInit { shell } => run_shell_init(shell)?,
         .History { json, limit } => run_history(json, limit)?,
         .ImportSmcli { path } => run_import_smcli(path)?,
         .ImportAtuin { replace, path } => run_import_atuin(replace, path)?,
@@ -451,6 +600,8 @@ priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts } fails { s
         .Reindex { download } => run_reindex(download)?,
         .Indexes { prune, json } => run_indexes(prune, json)?,
         .Health { json } => return run_health(json)?,
+        .Pick { mode, query } => return run_pick_command(mode, query)?,
+        .Init { keys, potion } => run_init(keys, potion)?,
     }
     0
 }
@@ -461,7 +612,7 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { Accounts } {
+    provide { Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
         let action = parse_args(std.os.args()) catch {
             UsageError.Usage { message } => {
                 let _ = complain(message)
@@ -480,6 +631,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             ShellError.UnknownShell { shell } => complain("unknown shell '$shell'"),
             CliError.SameDatabase => complain("the source is the hmm database itself"),
             CliError.BadTime { value } => complain("invalid time: $value"),
+            CliError.BadKeys => complain("--keys takes up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o or none"),
+            CliError.NotATerminal => complain("hmm init --keys needs a terminal; pass --keys up,ctrl-r,left,right,ctrl-o"),
+            CliError.NoTerminal => complain("hmm pick needs a terminal"),
             bsqlite.Error.Busy => complain("the database is locked by another process; try again"),
             StoreError.NewerVersion { found, supported } => complain("the database version $found is newer than this hmm supports ($supported)"),
             StoreError.BadRow => complain("the database holds a row hmm cannot read"),

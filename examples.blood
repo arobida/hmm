@@ -210,7 +210,7 @@ pub fn load_examples(data_dir: str, cache_dir: str, platform: str) -> Corpus nee
 /// (the value of `PATH`), or a name in `history`. Relative folders are not searched.
 pub fn installed_programs(c: Corpus, path_value: str, history: [str]) -> Set<str> needs { std.sys.Fs } {
     let wanted: Set<str> = Set.new()
-    for e in c.examples { wanted.insert(e.program.clone()) }
+    for e in c.examples { wanted.insert(example_owner(e)) }
     let found: Set<str> = Set.new()
     for name in history {
         if wanted.contains(name.clone()) { found.insert(name.clone()) }
@@ -230,6 +230,14 @@ priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
     let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError {} => return false }
     // Mode 0 means the file system does not track permissions.
     info.kind == std.sys.FileKind.File && (info.mode == 0 || info.mode.to_u64() & 73 != 0)
+}
+
+/// The program an example belongs to: tldr keeps `git reset` on its own page, `git-reset`.
+fn example_owner(e: Example) -> str {
+    let dash = e.program.find("-") catch { NotFound {} => return e.program.clone() }
+    let head = e.program[0..dash].clone()
+    let spaced = "$head ${e.program[dash + 1..e.program.len()]}"
+    if e.template == spaced || e.template.starts_with("$spaced ") { head } else { e.program.clone() }
 }
 
 /// What the text before the question says about the command.
@@ -265,8 +273,8 @@ pub fn Corpus.candidates(c: Corpus, program: Option<str>, installed: Set<str>) -
     let out: Vec<u64> = []
     for i in 0..c.examples.len() {
         if c.shadowed[i] { continue }
-        let name = c.examples[i].program.clone()
-        if program is .Some(wanted) && name != wanted { continue }
+        let name = example_owner(c.examples[i])
+        if program is .Some(wanted) && name != wanted && c.examples[i].program != wanted { continue }
         if installed.contains(name) { out.push(i) }
     }
     out

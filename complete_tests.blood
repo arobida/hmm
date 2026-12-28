@@ -1,0 +1,80 @@
+namespace hmm
+
+priv fn complete_hits(cwd: str, word: str, mode: ScanMode, limit: u64 = 100) -> Vec<str> needs { std.sys.Fs } {
+    complete_paths(CompletionRequest { cwd: cwd.clone(), home: "/h", word: word.clone(), mode, limit })
+}
+
+priv fn complete_fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in ["crates/smcli-search/tests/ranking.rs", "crates/smcli/src/main.rs", "src/main.rs", "src/lib.rs", "README.md", "target/debug/smcli", "node_modules/pkg/index.js", ".hidden/secret", "l1/l2/l3/l4/l5/keep.txt", "l1/l2/l3/l4/l5/l6/gone.txt", "crates/smcli-service/x", "plain.unique", "a$(id).unique"] {
+        std.sys.Fs.make_dir_all(std.path.parent("/p/$f") catch { NotFound {} => "/" })?
+        std.sys.write_text("/p/$f", "")?
+    }
+}
+
+test "complete: the @ word and the folder-or-file rule" {
+    assert((at_word("@rnkng") ?? "") == "rnkng")
+    assert(at_word("types@node") is .None)
+    for c in ["cd", "pushd", "popd", "z", "rmdir", "mkdir", "/bin/mkdir"] { assert(completion_mode(.Some(c.clone()), []) == .Dirs) }
+    assert(completion_mode(.None, []) == .All)
+    assert(completion_mode(.Some("cat"), []) == .All)
+    assert(completion_mode(.Some("cat"), [(2, 2)]) == .All)
+    assert(completion_mode(.Some("cat"), [(2, 1)]) == .Dirs)
+    assert(completion_mode(.Some("cat"), [(1, 2)]) == .Files)
+    let runs: Vec<(u64, u64)> = Vec.filled(20, (1, 0))
+    runs.push((0, 100))
+    assert(completion_mode(.Some("ls"), runs) == .Dirs)
+}
+
+test "complete: fuzzy, folders only, depth and skipped folders" {
+    provide { std.sys.MemFs } {
+        complete_fixture()?
+        assert(complete_hits("/p", "rnkng", .All) == ["crates/smcli-search/tests/ranking.rs"])
+        let mains = complete_hits("/p", "main", .All)
+        assert(mains[0] == "src/main.rs" && mains.contains("crates/smcli/src/main.rs"))
+        assert(complete_hits("/p", "serv", .Dirs) == ["crates/smcli-service/"])
+        let all = complete_hits("/p", "", .All)
+        for p in all { assert(!p.starts_with("target") && !p.starts_with("node_modules") && !p.starts_with(".hidden")) }
+        assert(all.contains("src/main.rs") && all.contains("l1/l2/l3/l4/l5/keep.txt") && all.contains("l1/l2/l3/l4/l5/l6/"))
+        assert(!all.contains("l1/l2/l3/l4/l5/l6/gone.txt"))
+        assert(complete_hits("/p", "", .All, 3).len() == 3)
+        // A name that could run code is not offered.
+        assert(complete_hits("/p", "unique", .All) == ["plain.unique"])
+    }
+}
+
+test "complete: globs" {
+    provide { std.sys.MemFs } {
+        complete_fixture()?
+        assert(complete_hits("/p", "src/**/*.rs", .All) == ["src/lib.rs", "src/main.rs"])
+        assert(complete_hits("/p", "*.md", .All).contains("README.md"))
+        for p in complete_hits("/p", "*.rs", .All) { assert(!p.contains("/")) }
+        assert(complete_hits("/p", "crates/**/*.rs", .All).contains("crates/smcli-search/tests/ranking.rs"))
+        assert(complete_hits("/p", "src/main.r[s]", .All) == ["src/main.rs"])
+        assert(complete_hits("/p", "src/??b.rs", .All) == ["src/lib.rs"])
+        assert(complete_hits("/p", "crates/**/*serv*", .Dirs) == ["crates/smcli-service/"])
+    }
+}
+
+test "complete: a previous pick comes first and ignore rules hold" {
+    provide { std.sys.MemFs } {
+        for f in ["a/note.md", "b/note.md", "skip.txt", "gone/inner.txt"] {
+            std.sys.Fs.make_dir_all(std.path.parent("/q/$f") catch { NotFound {} => "/" })?
+            std.sys.write_text("/q/$f", "")?
+        }
+        assert(complete_hits("/q", "note", .All)[0] == "a/note.md")
+        let picks = file_scores([FilePickRow { root: "/q", path: "b/note.md", at: 1.0 }], "/q", 1.0)
+        let got = complete_paths(CompletionRequest { cwd: "/q", home: "/h", word: "note", picks })
+        assert(got[0] == "b/note.md")
+        let hidden = complete_paths(CompletionRequest { cwd: "/q", home: "/h", word: "", user_ignore: "skip.txt\ngone/\n" })
+        for p in hidden { assert(!p.contains("skip") && !p.contains("gone")) }
+    }
+}
+
+test "complete: a literal backslash stays in a name" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        std.sys.write_text("${tmp.path()}/back\\slash.unique", "")?
+        assert(complete_hits(tmp.path(), "unique", .All) == ["back\\slash.unique"])
+    }
+}

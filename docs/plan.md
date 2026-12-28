@@ -215,6 +215,12 @@ Extends the current `@@` feature.
 | 4.4 Natural-language search over flags and subcommands | "undo last commit keep changes" offers `git reset --soft`, also when `git` is given, although tldr keeps it on the page `git-reset`. The 50 evaluation questions are measured against all 25,285 macOS entries; the smcli test ranks only 50 entries, and `hmm` scores 50 of 50 there |
 | 4.5 Insert at the prompt with placeholders | The command is inserted in all three shells and is not run |
 
+#### Phase 4 results so far
+
+- `@@` works in zsh, bash 5.3 and fish. A chosen example is inserted, never run, and the cursor goes to the first placeholder. bash 3.2 has no `@@` and no picker keys, as in smcli.
+- **Weak:** ranking over all 25,285 examples. Of the 50 evaluation questions, 12 have the exact expected template in the top 3 without a program, and 19 with the program given. Only 30 of the 50 templates exist in the data, so 30 is the most that this strict test can give.
+- Task 4.6 (new): show descriptions in the examples list, leave out entries that are not shell commands (such as editor keystrokes), show history rows only when they match well, and improve the ranking. Tune on half of the questions and measure on the other half.
+
 ### Phase 5: picker
 
 | Task | Done when |
@@ -227,6 +233,12 @@ Extends the current `@@` feature.
 | 5.4 Highlighting, alias display, `LS_COLORS` | Checked in light and dark terminals; `LS_COLORS` never hides the amber selection |
 | 5.5 Command menu for `hmm` with no arguments | Returns the same arguments as the normal CLI |
 
+#### Phase 5 results so far
+
+- 5.0 to 5.3 are done: 51 picker cases pass in real shells. The first frame takes 22 ms with 22,838 rows (smcli: 55 ms). Search by meaning takes 119 ms the first time and 83 ms after that.
+- All keys are off by default. `hmm init --keys` turns them on, and keys that another tool bound are kept.
+- Open: command coloring and `LS_COLORS` (5.4), and the command menu (5.5).
+
 ### Phase 6: files and content search
 
 | Task | Done when |
@@ -235,6 +247,12 @@ Extends the current `@@` feature.
 | 6.2 `@` path completion and Ctrl-E path editing | The scenarios in `path-completion` pass |
 | 6.3 Content search (Ctrl-G) | Results match `rg` on a fixture repository |
 | 6.4 Search from `~`, breadth first | Covers the open smcli change `home-file-search` |
+
+#### Phase 6 results so far
+
+- The engine for files, `@` completion and content search is done. The first results of `~/Dev` appear in 10 ms, a full listing takes 2.3 s, and ranking 150,000 paths takes 2 to 14 ms.
+- Open: the files and content screens in the picker, Ctrl-T, Ctrl-G and Ctrl-E.
+- Differences: content search is literal, and the `fff` query filters (`*.rs`, `!x`, `git:`) are missing. Names that are not UTF-8 are not offered.
 
 ### Phase 7: agents and workflows
 

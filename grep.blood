@@ -1,0 +1,265 @@
+namespace hmm
+
+// Content search. The query is literal with smart case, as smcli searches. The files come from `Scan`, so
+// `rg` and the direct scan read the same set; `rg` gets them as arguments, never through a shell.
+
+@derive(std.Eq, std.Show)
+pub struct GrepMatch {
+    /// Relative to the scope.
+    pub path: str
+    pub line: u64
+    /// Byte position of the first match in the line, from 1.
+    pub column: u64
+    /// Untrusted file text: strip control characters before drawing it.
+    pub text: str
+}
+
+priv const GREP_FILE_BYTES: u64 = 10485760
+priv const GREP_TEXT_BYTES: u64 = 400
+/// Files per step: a new query waits for at most one step.
+priv const GREP_BATCH: u64 = 256
+
+pub struct Grep {
+    priv scope: str
+    priv query: str
+    priv fold: bool
+    priv program: Option<str>
+    priv scan: Scan
+    priv pending: Vec<str>
+    priv at: u64
+    priv left: u64
+    /// The limit cut the results.
+    pub truncated: bool
+    pub done: bool
+    /// Why `rg` could not run; the search then went on without it.
+    pub message: Option<str>
+}
+
+/// The `rg` on `PATH`, ignoring relative entries.
+pub fn find_rg(path_var: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path_var.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = "$dir/rg"
+        if std.sys.Fs.exists(candidate) catch { std.sys.IoError {} => false } { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn grep_new(scope: str, query: str, program: Option<str>, move scan: Scan, move pending: Vec<str>, limit: u64) -> Grep {
+    let folded = std.text.ascii_lower_str(query)
+    let fold = folded == query
+    let invalid = query.is_empty() || query.contains("\n") || query.contains("\r")
+    Grep { scope: scope.clone(), query: query.clone(), fold, program: program.clone(), scan, pending, at: 0, left: limit, truncated: false, done: invalid || limit == 0, message: .None }
+}
+
+/// Searches every file the scope lists. `options.mode` and `options.regular_only` are set here.
+pub fn Grep.open(scope: str, query: str, move options: ScanOptions, program: Option<str>, limit: u64 = 500) -> Grep needs { std.sys.Fs } {
+    options.mode = .Files
+    options.regular_only = true
+    grep_new(scope, query, program, Scan.open(scope, options), [], limit)
+}
+
+/// Searches the one file that Tab chose.
+pub fn Grep.file(scope: str, path: str, query: str, program: Option<str>, limit: u64 = 500) -> Grep {
+    grep_new(scope, query, program, Scan.none(), [path.clone()], limit)
+}
+
+/// The matches of the next batch of files, in listing then line order. Stop by not calling it again.
+pub fn Grep.next(mut g: Grep) -> Vec<GrepMatch> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<GrepMatch> = []
+    if g.done { return out }
+    while g.pending.len() - g.at < GREP_BATCH && !g.scan.done {
+        let more = g.scan.next(GREP_BATCH)
+        for i in 0..more.len() { g.pending.push(more[i].clone()) }
+    }
+    let files: Vec<str> = []
+    let bytes: u64 = 0
+    // The byte bound keeps the argument list far below the system's limit.
+    while g.at < g.pending.len() && files.len() < GREP_BATCH && bytes < 100000 {
+        bytes += g.pending[g.at].len()
+        files.push(g.pending[g.at].clone())
+        g.at += 1
+    }
+    if g.at >= g.pending.len() {
+        if g.scan.done { g.done = true }
+    }
+    if files.is_empty() { return out }
+    let found = g.search(files.view_of())
+    for i in 0..found.len() {
+        if g.left == 0 {
+            g.truncated = true
+            g.done = true
+            break
+        }
+        g.left -= 1
+        out.push(found[i].clone())
+    }
+    out
+}
+
+priv fn Grep.search(mut g: Grep, files: [str]) -> Vec<GrepMatch> needs { std.sys.Fs, std.sys.Process } {
+    if g.program is .Some(program) {
+        try {
+            return g.search_rg(program, files)?
+        } catch {
+            std.sys.IoError { kind } => {
+                g.message = .Some("rg did not run: ${std.sys.IoKind.message(kind)}")
+                g.program = .None
+            }
+        }
+    }
+    let out: Vec<GrepMatch> = []
+    for i in 0..files.len() {
+        // One more than is left shows that the limit cut something.
+        if out.len() > g.left { break }
+        g.scan_file(files[i], mut out)
+    }
+    out
+}
+
+priv fn grep_path(scope: str, path: str) -> str {
+    if scope.ends_with("/") { "$scope$path" } else { "$scope/$path" }
+}
+
+/// A line without its terminator, cut around the match when long.
+priv fn grep_record(path: str, line: u64, start: u64, bytes: [u8]) -> GrepMatch {
+    let end = bytes.len()
+    while end > 0 && (bytes[end - 1] == '\n' || bytes[end - 1] == '\r') { end -= 1 }
+    let from = if start > GREP_TEXT_BYTES / 2 { start - GREP_TEXT_BYTES / 2 } else { 0 }
+    if from > end { from = end }
+    let to = if end - from > GREP_TEXT_BYTES { from + GREP_TEXT_BYTES } else { end }
+    // Never start or stop inside a UTF-8 sequence.
+    while from < to && bytes[from] >= 0x80 && bytes[from] < 0xC0 { from += 1 }
+    while to > from && to < end && bytes[to] >= 0x80 && bytes[to] < 0xC0 { to -= 1 }
+    let text = std.path.OsPath.from_bytes(bytes[from..to]).to_str_lossy()
+    GrepMatch { path: path.clone(), line, column: start + 1, text }
+}
+
+priv fn Grep.scan_file(g: Grep, path: str, mut out: Vec<GrepMatch>) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(grep_path(g.scope, path), GREP_FILE_BYTES) catch { std.sys.IoError {} => return }
+    let bytes = data.view_of()
+    let needle = g.query
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return }
+    }
+    let line: u64 = 1
+    let start: u64 = 0
+    while start < bytes.len() && out.len() <= g.left {
+        let end = start
+        while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+        if find_bytes(bytes[start..end], needle, g.fold) is .Some(at) {
+            out.push(grep_record(path, line, at, bytes[start..end]))
+        }
+        line += 1
+        start = end + 1
+    }
+}
+
+/// The first place `needle` occurs; with `fold`, `needle` is lower case and ASCII case is ignored.
+priv fn find_bytes(hay: [u8], needle: [u8], fold: bool) -> Option<u64> {
+    let n = needle.len()
+    if n == 0 || n > hay.len() { return .None }
+    let first = needle[0]
+    for at in 0..hay.len() - n + 1 {
+        let b = if fold { std.text.ascii_lower(hay[at]) } else { hay[at] }
+        if b != first { continue }
+        let k: u64 = 1
+        while k < n {
+            let c = if fold { std.text.ascii_lower(hay[at + k]) } else { hay[at + k] }
+            if c != needle[k] { break }
+            k += 1
+        }
+        if k == n { return .Some(at) }
+    }
+    .None
+}
+
+/// `rg --json` gives text, or base64 `bytes` when it is not UTF-8.
+priv fn rg_bytes(value: std.json.Cursor) -> Vec<u8> fails { std.json.Bad } {
+    if (try value.field("text")) is .Ok(text) { return std.bytes.of_str(text.as_str()?) }
+    let encoded = value.field("bytes")?.as_str()?
+    std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed {} => [] }
+}
+
+/// An `end` message carries `binary_offset` when rg met a NUL byte in the file.
+priv fn rg_saw_nul(data: std.json.Cursor) -> bool {
+    try {
+        let _offset = data.field("binary_offset")?.as_u64()?
+        return true
+    } catch {
+        std.json.Bad {} => return false
+    }
+}
+
+priv struct RgHit {
+    file: u64
+    record: GrepMatch
+}
+
+priv fn Grep.search_rg(g: Grep, program: str, files: [str]) -> Vec<GrepMatch> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for flag in ["--no-config", "--json", "--fixed-strings", "--no-messages", "--encoding", "none"] {
+        std.sys.arg(mut cmd, flag)
+    }
+    std.sys.arg(mut cmd, if g.fold { "--ignore-case" } else { "--case-sensitive" })
+    std.sys.arg(mut cmd, "--max-count")
+    std.sys.arg(mut cmd, "${g.left + 1}")
+    std.sys.arg(mut cmd, "--regexp")
+    std.sys.arg(mut cmd, g.query)
+    std.sys.arg(mut cmd, "--")
+    // rg's --max-filesize does not apply to files named as arguments.
+    let named: u64 = 0
+    for i in 0..files.len() {
+        let info = std.sys.Fs.lstat(grep_path(g.scope, files[i])) catch { std.sys.IoError {} => continue }
+        if info.len > GREP_FILE_BYTES { continue }
+        std.sys.arg(mut cmd, files[i])
+        named += 1
+    }
+    // Without a file rg would search the whole folder.
+    if named == 0 { return [] }
+    std.sys.in_dir(mut cmd, g.scope)
+    let stdout = ""
+    try {
+        stdout = std.sys.Process.run(cmd)?.stdout
+    } catch {
+        // Status 1 is "no match"; 2 is an unreadable file, with the other results still printed.
+        std.sys.Nonzero { output } => { stdout = output.stdout.clone() },
+        std.sys.IoError { kind, path } => { fail std.sys.IoError { kind, path } },
+    }
+    // rg prints files in the order its threads finish: group by file, then restore the listing order.
+    let order: Map<str, u64> = Map.new()
+    for i in 0..files.len() { order.insert(files[i].clone(), i) }
+    let hits: Vec<RgHit> = []
+    let binary: Set<str> = Set.new()
+    for message in stdout.lines() {
+        try {
+            let root = std.json.Cursor.new(message)
+            let kind = root.field("type")?.as_str()?
+            if kind != "match" && kind != "end" { continue }
+            let data = root.field("data")?
+            let raw = rg_bytes(data.field("path")?)?
+            let path = std.path.OsPath.from_bytes(raw.view_of()).to_str_lossy()
+            if kind == "end" {
+                if rg_saw_nul(data) { let _new = binary.insert(path) }
+                continue
+            }
+            let text = rg_bytes(data.field("lines")?)?
+            let at = data.field("submatches")?.index(0)?.field("start")?.as_u64()?
+            let line = data.field("line_number")?.as_u64()?
+            let file = order.lookup(path) ?? continue
+            hits.push(RgHit { file, record: grep_record(path, line, at, text.view_of()) })
+        } catch {
+            std.json.Bad {} => continue,
+        }
+    }
+    hits.sort_by({ a, b =>
+        if a.file != b.file {
+            if a.file < b.file { .Less } else { .Greater }
+        } else if a.record.line < b.record.line { .Less } else { .Greater }
+    })
+    let out: Vec<GrepMatch> = []
+    for i in 0..hits.len() {
+        if !binary.contains(hits[i].record.path) { out.push(hits[i].record.clone()) }
+    }
+    out
+}

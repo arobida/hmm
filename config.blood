@@ -102,3 +102,36 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoE
         },
     }
 }
+
+/// Writes `config` to `path`, through a symlink when the path is one, so that a config kept in a
+/// dotfiles folder stays linked. A config.json field that hmm does not know is not kept.
+pub fn save_config(path: str, config: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = path.clone()
+    if std.sys.Fs.exists(path)? {
+        target = std.sys.Fs.resolve(path)?
+    } else {
+        let folder = std.path.parent(path) catch { NotFound => "." }
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    }
+    let text = "${std.json.encode_pretty(config)}\n"
+    std.sys.Fs.write_atomic(target, std.bytes.of_str(text))?
+}
+
+/// Switches the keys of `list` (comma separated, or "none") on and all others off.
+pub fn set_keys(mut config: Config, list: str) -> bool {
+    let names: Vec<str> = []
+    for part in list.split(",") { names.push(std.text.ascii_lower_str(part.trim().clone())) }
+    for name in names {
+        if name != "up" && name != "ctrl-r" && name != "left" && name != "right" && name != "ctrl-t" && name != "ctrl-g" && name != "ctrl-o" && !(name == "none" && names.len() == 1) {
+            return false
+        }
+    }
+    config.up_key = names.contains("up")
+    config.ctrl_r_key = names.contains("ctrl-r")
+    config.left_key = names.contains("left")
+    config.right_key = names.contains("right")
+    config.ctrl_t_key = names.contains("ctrl-t")
+    config.ctrl_g_key = names.contains("ctrl-g")
+    config.ctrl_o_key = names.contains("ctrl-o")
+    true
+}

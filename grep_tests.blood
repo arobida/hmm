@@ -1,0 +1,95 @@
+namespace hmm
+
+priv fn all_matches(mut g: Grep) -> Vec<GrepMatch> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<GrepMatch> = []
+    while !g.done {
+        let batch = g.next()
+        for i in 0..batch.len() { out.push(batch[i].clone()) }
+    }
+    out
+}
+
+priv fn grep_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound {} => "/" })?
+    std.sys.write_text(path, text)?
+}
+
+priv fn grep_fixture(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    grep_put("$root/.git/HEAD", "Needle in git\n")?
+    grep_put("$root/.gitignore", "ignored.txt\n")?
+    grep_put("$root/a.txt", "one needle\r\nNEEDLE Needle\nnothing\n-e (needle.* \u{1b}[31m needle\n")?
+    grep_put("$root/ignored.txt", "needle\n")?
+    grep_put("$root/bin", "needle\nx\u{0}y\n")?
+    grep_put("$root/-dash name\nnl", "a needle")?
+    let long = ""
+    for i in 0..200 { long.push("héllo ") }
+    long.push("needle")
+    for i in 0..200 { long.push(" wörld") }
+    grep_put("$root/sub/long.txt", "$long\n")?
+    for i in 0..300 { grep_put("$root/many/f$i", "needle\n")? }
+    let huge = std.bytes.of_str("needle\n")
+    for i in 0..10500000 { huge.push('a') }
+    std.sys.Fs.write("$root/huge", huge)?
+    let latin = std.bytes.of_str("needle caf")
+    latin.push(0xE9)
+    std.sys.Fs.write("$root/latin", latin)?
+}
+
+test "grep: the direct scan is literal with smart case" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Process.Test } {
+            grep_fixture("/r")?
+            let options = ScanOptions { home: "/h" }
+            let g = Grep.open("/r", "(needle.*", options, .None)
+            let hits = all_matches(mut g)
+            assert(hits.len() == 1 && hits[0].path == "a.txt" && hits[0].line == 4 && hits[0].column == 4)
+            let upper = Grep.open("/r", "NEEDLE", ScanOptions { home: "/h" }, .None)
+            assert(all_matches(mut upper).len() == 1)
+            let one = Grep.file("/r", "a.txt", "needle", .None)
+            let lines = all_matches(mut one)
+            assert(lines.len() == 3 && lines[0].text == "one needle" && lines[1].column == 1)
+            let empty = Grep.open("/r", "", ScanOptions { home: "/h" }, .None)
+            assert(empty.done)
+        }
+    }
+}
+
+test "grep: rg and the direct scan agree" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        let root = tmp.path()
+        grep_fixture(root)?
+        let path_var = std.sys.Env.var("PATH") ?? ""
+        let program = find_rg(path_var)
+        assert(program.is_some())
+        for query in ["needle", "Needle", "-e", "(needle.*", "café", "zzz"] {
+            let direct = Grep.open(root, query, ScanOptions { home: "/nonexistent" }, .None, 1000)
+            let with_rg = Grep.open(root, query, ScanOptions { home: "/nonexistent" }, program, 1000)
+            let a = all_matches(mut direct)
+            let b = all_matches(mut with_rg)
+            assert(with_rg.message is .None)
+            assert(a.len() == b.len())
+            for i in 0..a.len() { assert(a[i] == b[i]) }
+            if query == "needle" {
+                assert(a.len() == 306)
+                let long: u64 = 0
+                for m in a {
+                    assert(!m.path.contains("ignored") && m.path != "bin")
+                    assert(m.text.len() <= 400)
+                    if m.path == "sub/long.txt" { long += 1 }
+                }
+                assert(long == 1)
+            }
+        }
+        let capped = Grep.open(root, "needle", ScanOptions { home: "/nonexistent" }, program, 10)
+        assert(all_matches(mut capped).len() == 10 && capped.truncated)
+        // Stop while running: the first step leaves the rest unread.
+        let running = Grep.open(root, "needle", ScanOptions { home: "/nonexistent" }, .None, 1000)
+        let first = running.next()
+        assert(!first.is_empty() && !running.done)
+        // A missing rg falls back and says so.
+        let gone = Grep.open(root, "needle", ScanOptions { home: "/nonexistent" }, .Some("/nonexistent/rg"), 1000)
+        assert(all_matches(mut gone).len() == 306 && gone.message is .Some)
+    }
+}

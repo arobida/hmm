@@ -14,6 +14,9 @@ blood lint                 # run after check and test pass; an unused `pub` item
 blood build -o hmm --release            # build the binary (gitignored)
 python3 tests/cli.py --binary ./hmm     # end-to-end command line tests
 python3 tests/shell_hooks.py --binary ./hmm   # real zsh, bash and fish sessions in pseudo-terminals
+python3 tests/picker.py --binary ./hmm --shard 0/5   # picker cases; run shards 0 to 4 in parallel
+python3 tests/screen.py                       # every way to leave the inline screen
+python3 tests/quoting.py                      # quoted paths in real shells
 ```
 
 Run `hmm` by hand only with a temporary `HOME`, `HMM_DB` and `HMM_CONFIG`, so that it does not touch real history.

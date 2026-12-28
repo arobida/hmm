@@ -1,0 +1,232 @@
+namespace hmm
+
+priv fn files_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound {} => "/" })?
+    std.sys.write_text(path, text)?
+}
+
+priv fn files_listed(scope: str, move options: ScanOptions) -> Vec<str> needs { std.sys.Fs } {
+    let scan = Scan.open(scope, options)
+    let out: Vec<str> = []
+    while !scan.done {
+        let batch = scan.next(3)
+        for i in 0..batch.len() { out.push(batch[i].clone()) }
+    }
+    out
+}
+
+priv fn files_ranked(paths: [str], move ranking: FileRanking) -> Vec<str> {
+    let ranker = FileRanker.new(ranking)
+    ranker.add(paths)
+    ranker.results()
+}
+
+test "files: a repository honors nested ignore files with negation" {
+    provide { std.sys.MemFs } {
+        files_put("/h/r/.git/info/exclude", "excluded.txt\n")?
+        files_put("/h/.config/git/ignore", "global.txt\n")?
+        files_put("/h/r/.gitignore", "*.log\nbuild/\n")?
+        files_put("/h/r/sub/.gitignore", "!keep.log\nlocal.txt\n")?
+        files_put("/h/r/.ignore", "dot.txt\n")?
+        for f in ["a.rs", "x.log", "build/o", "excluded.txt", "global.txt", "dot.txt", "local.txt", "sub/keep.log", "sub/drop.log", "sub/local.txt", "sub/deep/keep.log", "node_modules/m.js", "nested/.git/HEAD", "nested/n.log"] {
+            files_put("/h/r/$f", "")?
+        }
+        let got = files_listed("/h/r", ScanOptions { home: "/h", mode: .Files })
+        got.sort()
+        // The nested repository starts fresh, so the outer `*.log` does not reach it.
+        assert(got == [".gitignore", ".ignore", "a.rs", "local.txt", "nested/n.log", "node_modules/m.js", "sub/.gitignore", "sub/deep/keep.log", "sub/keep.log"])
+        // Opened below the root, the rules above still apply.
+        let below = files_listed("/h/r/sub", ScanOptions { home: "/h" })
+        below.sort()
+        assert(below == [".gitignore", "deep/", "deep/keep.log", "keep.log"])
+        assert(initial_scope("/h/r/sub/deep") == "/h/r")
+        assert(initial_scope("/h/elsewhere/") == "/h/elsewhere")
+    }
+}
+
+test "files: modes, breadth first, outside a repository" {
+    provide { std.sys.MemFs } {
+        for f in ["a/deep/er/f", "b/target.txt", ".gitignore", "node_modules/x", ".local/state/smcli/history.db", ".local/share/s", "top"] {
+            files_put("/h/$f", "top\n")?
+        }
+        let all = files_listed("/h", ScanOptions { home: "/h" })
+        // Every entry of one depth comes before any deeper one; `.gitignore` only counts inside a repository.
+        assert(all == [".gitignore", ".local/", "a/", "b/", "top", ".local/share/", "a/deep/", "b/target.txt", ".local/share/s", "a/deep/er/", "a/deep/er/f"])
+        assert(files_listed("/h/a", ScanOptions { home: "/h", mode: .Dirs }) == ["deep/", "deep/er/"])
+        assert(files_listed("/h/a", ScanOptions { home: "/h", mode: .Files }) == ["deep/er/f"])
+    }
+}
+
+test "files: the limit cuts only deeper levels and is reported" {
+    provide { std.sys.MemFs } {
+        for i in 0..30 { files_put("/h/a/sub/f$i", "")? }
+        files_put("/h/b/target.txt", "")?
+        let scan = Scan.open("/h", ScanOptions { home: "/h", limit: 5 })
+        let got = scan.next()
+        assert(got.contains("b/target.txt") && got.contains("b/"))
+        assert(scan.truncated && scan.done)
+    }
+}
+
+test "files: a listing stops between batches" {
+    provide { std.sys.MemFs } {
+        for i in 0..20 { files_put("/h/d$i/f", "")? }
+        let scan = Scan.open("/h", ScanOptions { home: "/h" })
+        let first = scan.next(1)
+        assert(first.len() == 20 && !scan.done && !scan.truncated)
+    }
+}
+
+test "files: ignoreFile matches anywhere or from home" {
+    provide { std.sys.MemFs } {
+        for f in ["a/b/x.log", "p/node_modules/m/i.js", "Secrets/key", "p/Secrets/s", "a/main.rs"] { files_put("/h/$f", "")? }
+        files_put("/srv/p/x.log", "")?
+        files_put("/srv/p/Secrets/s", "")?
+        let text = "*.log\nnode_modules/\n/Secrets\n"
+        let got = files_listed("/h", ScanOptions { home: "/h", mode: .Files, user_ignore: text.clone() })
+        got.sort()
+        assert(got == ["a/main.rs", "p/Secrets/s"])
+        // Outside home a `/` pattern (anchored to home) does not apply.
+        assert(files_listed("/srv/p", ScanOptions { home: "/h", mode: .Files, user_ignore: text.clone() }) == ["Secrets/s"])
+        // A scope below an ignored folder shows nothing.
+        assert(files_listed("/h/Secrets", ScanOptions { home: "/h", user_ignore: text.clone() }).is_empty())
+        // Patterns apply before the limit.
+        assert(files_listed("/h/a", ScanOptions { home: "/h", mode: .Files, user_ignore: text.clone(), limit: 3 }) == ["main.rs"])
+    }
+}
+
+test "files: the whole home is searched, not only the first folder" {
+    provide { std.sys.MemFs } {
+        for i in 0..50 { files_put("/h/.config/c$i", "")? }
+        files_put("/h/Documents/report.txt", "")?
+        let all = files_listed("/h", ScanOptions { home: "/h" })
+        assert(files_ranked(all, FileRanking { query: "report" })[0] == "Documents/report.txt")
+    }
+}
+
+test "files: ranking prefers the file name, the current folder and the shorter path" {
+    let paths = ["crates/smcli-search/tests/ranking.rs", "crates/smcli/src/main.rs", "src/main.rs", "main/other.txt"]
+    assert(files_ranked(paths, FileRanking { query: "rnkng" }) == ["crates/smcli-search/tests/ranking.rs"])
+    assert(files_ranked(paths, FileRanking { query: "main" })[0] == "src/main.rs")
+    assert(files_ranked(paths, FileRanking { query: "main.rs", near: "crates/smcli/" })[0] == "crates/smcli/src/main.rs")
+    assert(files_ranked(paths, FileRanking { query: "main", limit: 1 }).len() == 1)
+    assert(files_ranked(paths, FileRanking { query: "zzz" }).is_empty())
+}
+
+test "files: picks lift close matches, exact names stay first, history counts under the scope only" {
+    let rows = [
+        FilePickRow { root: "/h/Dev/smcli", path: "crates/picker.rs", at: 1000.0 },
+        FilePickRow { root: "/h/project_one", path: "a", at: 1000.0 },
+        FilePickRow { root: "/h/projectXone", path: "b", at: 1000.0 },
+        FilePickRow { root: "/h/Project_One", path: "c", at: 1000.0 },
+    ]
+    let one = file_scores(rows, "/h/project_one", 1000.0)
+    assert(one.len() == 1 && one.contains("a"))
+    let picks = file_scores(rows, "/h", 1000.0)
+    let paths = ["aa/picker.rs", "Dev/smcli/crates/picker.rs", "picker"]
+    let got = files_ranked(paths, FileRanking { query: "picker.rs", picks: picks.clone() })
+    assert(got[0] == "Dev/smcli/crates/picker.rs")
+    // An exact name beats an earlier pick.
+    assert(files_ranked(paths, FileRanking { query: "picker", picks: picks.clone() })[0] == "picker")
+    // A blank query lists history first: picks above folders only visited.
+    let visits = file_scores([FilePickRow { root: "/h/Dev/smcli", path: "", at: 1000.0 }], "/h", 1000.0)
+    let blank = ["aa/", "Dev/smcli/", "Dev/smcli/crates/picker.rs"]
+    assert(files_ranked(blank, FileRanking { query: "", picks, visits: visits.clone() }) == ["Dev/smcli/crates/picker.rs", "Dev/smcli/", "aa/"])
+    // A folder worked in often ranks above one with no history.
+    let dirs = ["x/smcli/", "Dev/smcli/"]
+    assert(files_ranked(dirs, FileRanking { query: "smcli", visits })[0] == "Dev/smcli/")
+}
+
+test "files: scope rules" {
+    assert((widen_scope("/Users/u/Dev/Apps/smcli", "/Users/u") ?? "") == "/Users/u/Dev/Apps")
+    assert((widen_scope("/Users/u/Dev", "/Users/u") ?? "") == "/Users/u")
+    assert(widen_scope("/Users/u", "/Users/u") is .None)
+    assert(widen_scope("/var/log", "/Users/u") is .None)
+    assert(widen_scope("/", "/Users/u") is .None)
+    assert(widen_scope("/Users/uu/x", "/Users/u") is .None)
+    assert(tab_scope("/h/r", "crates/smcli-service/") == .Folder { scope: "/h/r/crates/smcli-service" })
+    assert(tab_scope("/h/r", "crates/picker.rs") == .GrepFile { path: "crates/picker.rs" })
+    assert(home_relative("/h/Dev/x", "/h") == "~/Dev/x")
+    assert(home_relative("/h", "/h") == "~")
+    assert(home_relative("/hh", "/h") == "/hh")
+}
+
+test "files: long paths keep the file name" {
+    assert(shorten_path("src/main.rs", 40) == "src/main.rs")
+    assert(shorten_path("a/b", 3) == "a/b")
+    let deep = shorten_path("services/backend/internal/handlers/user_profile.go", 40)
+    assert(deep.starts_with("services/") && deep.contains("…") && deep.ends_with("/user_profile.go") && text_width(deep) <= 40)
+    let long = shorten_path("dir/a_very_long_file_name.go", 12)
+    assert(long.starts_with("a") && long.ends_with("…") && text_width(long) <= 12)
+    assert(text_width(shorten_path("日本語/ディレクトリ/ファイル名.rs", 10)) <= 10)
+    let wide = shorten_path("日本語の長い名前のファイル.rs", 5)
+    assert(wide.ends_with("…") && text_width(wide) <= 5)
+    assert(shorten_path("abc/def", 0) == "")
+    assert(text_width(shorten_path("abc/def", 1)) <= 1)
+    assert(shorten_path("abc/de", 3) == "de")
+    let dir = shorten_path("very/long/directory/", 16)
+    assert(dir.starts_with("very") && dir.contains("…") && dir.ends_with("/directory/") && text_width(dir) <= 16)
+    assert(shorten_path("very/long/directory/", 10) == "directory/")
+    assert(shorten_path("long/path/file/", 4) == "file")
+    assert(!shorten_path("a\nb\u{1b}[31m", 40).contains("\n"))
+}
+
+priv fn files_sh(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let _out = std.sys.Process.run(cmd)?
+}
+
+test "files: real disk, symlink loop, unreadable folder, odd names, inserted paths" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        files_sh("cd '$root' && mkdir -p x y locked home/p && touch x/a.swift x/b.swift locked/f real.txt 'sp ace' \"q'uote\" && touch \"$$(printf 'new\\nline')\" && ln -s .. x/loop && ln -s real.txt link.txt && ln -s x alias && chmod 000 locked")?
+        defer { let _ = files_sh("chmod 755 '$root/locked'") catch { std.sys.IoError { path } => { let _ = dbg(path) }, std.sys.Nonzero { output } => { let _ = dbg(output) } } }
+        let scan = Scan.open(root, ScanOptions { home: "$root/home" })
+        let got = scan.next(1000)
+        assert(scan.done && scan.skipped == 1)
+        assert(got.contains("x/loop") && !got.contains("x/loop/"))
+        assert(got.contains("locked/") && !got.contains("locked/f"))
+        assert(got.contains("new\nline") && got.contains("sp ace") && got.contains("q'uote"))
+        assert(insert_path(root, "new\nline", root) == "new\nline")
+        assert(!quote_word("new\nline", "zsh").contains("\n"))
+
+        assert(insert_path(root, "x/a.swift", "$root/x") == "a.swift")
+        assert(insert_path(root, "x/b.swift", "$root/y") == "$root/x/b.swift")
+        assert(insert_path(root, "x/b.swift", "/") == "$root/x/b.swift")
+        assert(insert_path(root, "x/b.swift", root) == "x/b.swift")
+        assert(insert_path(root, "", root) == "")
+        assert(insert_path(root, "x/a.swift", "$root/alias") == "a.swift")
+        assert(insert_path(root, "link.txt", root) == "link.txt")
+        assert(insert_path(root, "x/", root) == "x/")
+
+        // A home reached through a symlink still anchors `/` patterns.
+        files_sh("cd '$root' && touch home/p/s && ln -s home hl")?
+        let through = Scan.open("$root/home", ScanOptions { home: "$root/hl", user_ignore: "/p\n" })
+        assert(through.next(10).is_empty())
+    }
+}
+
+test "files: fifty thousand files arrive in batches" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        files_sh("cd '${tmp.path()}' && for d in $$(seq 0 99); do mkdir d$$d; (cd d$$d && touch $$(seq -f 'f%g' 0 499)); done")?
+        let scan = Scan.open(tmp.path(), ScanOptions { home: "/nonexistent" })
+        let ranker = FileRanker.new(FileRanking { query: "d99f499" })
+        let first = scan.next(1000)
+        assert(first.len() >= 1000 && first.len() < 2000 && !scan.done)
+        ranker.add(first)
+        let total = first.len()
+        while !scan.done {
+            let batch = scan.next()
+            total += batch.len()
+            ranker.add(batch)
+        }
+        assert(total == 50100)
+        assert(ranker.results()[0] == "d99/f499")
+    }
+}

@@ -102,3 +102,25 @@ test "malformed JSON names the file" {
         assert false
     }
 }
+
+test "save_config writes through a symlinked config file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dotfiles")?
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write("/dotfiles/hmm.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.symlink("/dotfiles/hmm.json", "/h/config.json")?
+        let config = Config {}
+        assert set_keys(mut config, "up, Ctrl-R")
+        save_config("/h/config.json", config)?
+        assert std.sys.Fs.lstat("/h/config.json")?.kind == std.sys.FileKind.Symlink
+        let saved = load_config("/dotfiles/hmm.json")?
+        assert saved.up_key && saved.ctrl_r_key && !saved.left_key && !saved.ctrl_o_key
+    }
+}
+
+test "set_keys takes the smcli names, or none alone" {
+    let config = Config { up_key: true }
+    assert !set_keys(mut config, "up,hyper") && !set_keys(mut config, "none,up")
+    assert config.up_key
+    assert set_keys(mut config, "none") && !config.up_key
+}

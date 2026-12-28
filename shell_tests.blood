@@ -1,14 +1,14 @@
 namespace hmm
 
 priv fn assigns(shell: str, binary: str, line: str) -> bool {
-    let snippet = shell_init(shell, binary) catch {
+    let snippet = shell_init(shell, binary, Config {}, "/state") catch {
         ShellError.UnknownShell { .. } => return false,
     }
     snippet.contains(line)
 }
 
 test "rejects an unknown shell" {
-    let got = shell_init("tcsh", "/bin/hmm") catch {
+    let got = shell_init("tcsh", "/bin/hmm", Config {}, "/state") catch {
         ShellError.UnknownShell { shell } => shell.clone(),
     }
     assert(got == "tcsh")

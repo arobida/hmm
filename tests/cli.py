@@ -345,6 +345,36 @@ class Cli(unittest.TestCase):
             self.assertNotIn(b"blood failure", error)
             self.assertIn(run.returncode, (0, -13), error)
 
+    def test_init_writes_keys_that_shell_init_binds(self):
+        home = self.home
+        self.assertNotIn("_hmm_bind ", home.run("shell-init", "zsh"))
+        out = home.run("init", "--keys", "ctrl-r,up")
+        self.assertIn("shell-init", out)
+        self.assertFalse(list(home.dir.glob(".*rc")), "init edited a startup file")
+        saved = json.loads(home.config.read_text())
+        self.assertEqual((saved["ctrlRKey"], saved["upKey"], saved["leftKey"]), (True, True, False))
+        self.assertIn("(( 1 )) && _hmm_bind $_hmm_keymap '^R'", home.run("shell-init", "zsh"))
+        home.run("init", "--keys", "none")
+        self.assertNotIn("_hmm_bind ", home.run("shell-init", "zsh"))
+        home.run("init", "--keys", "hyper", code=1)
+        # Without a terminal nothing is asked, so nothing can hang.
+        home.run("init", "--keys", code=1)
+        self.assertIn("shell-init", home.run("init"))
+
+    def test_init_keeps_a_symlinked_config(self):
+        home = self.home
+        real = home.dir / "dotfiles.json"
+        real.write_text("{}")
+        home.config.symlink_to(real)
+        home.run("init", "--keys", "up")
+        self.assertTrue(home.config.is_symlink())
+        self.assertTrue(json.loads(real.read_text())["upKey"])
+
+    def test_pick_without_a_terminal_fails_without_output(self):
+        done = subprocess.run([BINARY, "pick"], capture_output=True, env=self.home.env, timeout=20, start_new_session=True)
+        self.assertEqual((done.returncode, done.stdout), (1, b""))
+        self.assertTrue(done.stderr.startswith(b"hmm: "), done.stderr)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

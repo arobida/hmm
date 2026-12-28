@@ -1,0 +1,717 @@
+// `hmm pick`: the inline history picker and the plain-English command completion (`@@`), after
+// smcli's picker.rs and cli/pick.rs. The chosen text goes to stdout. Nothing here runs a command.
+namespace hmm
+
+/// Rows the frame asks for; a shorter terminal gets fewer.
+const PICK_ROWS: u16 = 14
+/// The first frame shows these; the rest of the history loads in the background.
+const PICK_FIRST: u64 = 400
+const PICK_COLUMNS: str = "command, expanded_command, directory, started_at, exit_code"
+
+@derive(Copy, Eq)
+pub enum PickMode {
+    History
+    Suggest
+    Examples
+}
+
+/// One row: a command of the history, or an example.
+@derive(std.Show, std.Eq)
+pub struct PickRow {
+    /// History rows: the command key, with the alias expansion.
+    pub key: str
+    /// What is inserted at the prompt.
+    pub insert: str
+    pub label: str
+    lower: str
+    pub directory: str = ""
+    /// Zero for a row that never ran.
+    pub at: f64 = 0.0
+    pub failed: bool = false
+    /// Shown below the list for the cursor row.
+    pub note: str = ""
+}
+
+/// Work for the background task.
+pub enum PickWant {
+    Suggest,
+    Meaning { query: str },
+    Examples { query: str, all: bool },
+}
+
+/// What the background task found.
+pub enum PickNews {
+    Loaded { rows: Vec<PickRow> },
+    Suggested { rows: Vec<PickRow> },
+    Meaning { query: str, rows: Vec<PickRow>, note: str },
+    Examples { query: str, all: bool, rows: Vec<PickRow>, note: str },
+    Failed { note: str },
+}
+
+pub struct Picker {
+    pub mode: PickMode = .History
+    pub query: str = ""
+    pub history: Vec<PickRow> = []
+    suggested: Vec<PickRow> = []
+    examples: Vec<PickRow> = []
+    meaning: Vec<PickRow> = []
+    /// The meaning rows replace the filtered history until the query changes.
+    pub meant: bool = false
+    /// Indices into the list of the current mode that match the query.
+    shown: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub complete: bool = false
+    waiting: bool = false
+    suggestions_loaded: bool = false
+    /// The program before `@@`, when there is one, and whether all programs are searched.
+    program: Option<str> = .None
+    all: bool = false
+    /// Wrappers such as `sudo` that stay in front of an example.
+    pub leading: str = ""
+    status: str = ""
+    home: str = ""
+    now: f64 = 0.0
+    pub wants: Vec<PickWant> = []
+}
+
+/// The chosen row, and what to store about it.
+pub struct Picked {
+    pub mode: PickMode
+    pub text: str
+    pub key: str
+    pub query: str
+    /// The meaning search gave the row.
+    pub semantic: bool
+}
+
+pub fn pick_row(key: str, directory: str, at: f64, exit_code: i64) -> PickRow {
+    let parts = command_parts(key)
+    let typed = parts.command.clone()
+    let label = typed.clone()
+    if parts.expanded is .Some(expanded) { label = "$typed  ↦  $expanded" }
+    let lower = std.text.ascii_lower_str(label)
+    PickRow { key: key.clone(), insert: move typed, label: move label, lower: move lower, directory: directory.clone(), at, failed: exit_code != 0 }
+}
+
+/// Appends the unique commands of `rows` (newest first) that `seen` does not hold.
+priv fn take_rows(rows: bsqlite.RowSet, mut seen: Set<str>, mut out: Vec<PickRow>) fails { StoreError } {
+    for i in 0..rows.len() {
+        let command = text_at(rows, i, 0)?
+        let expanded = opt_text_at(rows, i, 1)?
+        let key = command_key(command, expanded)
+        if !seen.insert(key.clone()) || is_own_command(expanded ?? command.clone()) { continue }
+        out.push(pick_row(key, text_at(rows, i, 2)?, real_at(rows, i, 3)?, int_at(rows, i, 4)?))
+    }
+}
+
+/// The unique commands, newest first. `limit` bounds the runs that are read.
+pub fn pick_history(mut db: bsqlite.Database, limit: Option<u64>) -> Vec<PickRow> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let tail = if limit is .Some(n) { " limit $n" } else { "" }
+    let rows = db.query("select $PICK_COLUMNS from commands where deleted_at is null order by started_at desc, id desc$tail")?
+    let seen: Set<str> = Set.new()
+    let out: Vec<PickRow> = []
+    take_rows(rows, mut seen, mut out)?
+    out
+}
+
+/// Stores the choice and the words that led to it, unless the capture filter refuses any of them.
+pub fn record_pick(mut db: bsqlite.Database, picked: Picked, directory: str, filter: CaptureFilter, now: f64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parts = command_parts(picked.key)
+    let query = std.text.join(std.text.split_whitespace(picked.query), " ")
+    if query.len() > 1000 { query = query[0..query.floor_char_boundary(1000)].clone() }
+    if !CaptureFilter.allows(filter, parts.command, directory) { return false }
+    if parts.expanded is .Some(expanded) && !CaptureFilter.allows(filter, expanded, directory) { return false }
+    if !query.is_empty() && !CaptureFilter.allows(filter, query, directory) { return false }
+    let values: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Text(std.bytes.of_str(query)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(picked.key)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(if picked.semantic { "search" } else { "suggest" })),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(directory)),
+        bsqlite.OwnedVal.Real(now),
+    ]
+    let _ = db.exec_params("insert into command_selections (query, command, kind, directory, selected_at) values (?, ?, ?, ?, ?)", values)?
+    true
+}
+
+// ---- state ----
+
+/// The list that the current mode filters.
+priv fn Picker.list_len(p: Picker) -> u64 {
+    match p.mode {
+        .History => if p.meant { p.meaning.len() } else { p.history.len() },
+        .Suggest => p.suggested.len(),
+        .Examples => p.examples.len(),
+    }
+}
+
+priv fn Picker.row(p: Picker, at: u64) -> view PickRow {
+    match p.mode {
+        .History => if p.meant { p.meaning[at] } else { p.history[at] },
+        .Suggest => p.suggested[at],
+        .Examples => p.examples[at],
+    }
+}
+
+priv fn query_words(query: str) -> Vec<str> {
+    std.text.split_whitespace(std.text.ascii_lower_str(query))
+}
+
+/// Every word of the query is part of the row. Meaning and example rows are already ranked for it.
+fn Picker.refilter(mut p: Picker) {
+    let words = if (p.mode == .History && !p.meant) || p.mode == .Suggest { query_words(p.query) } else { [] }
+    let shown: Vec<u64> = []
+    for i in 0..p.list_len() {
+        let fits = true
+        for w in words { fits = fits && p.row(i).lower.contains(w) }
+        if fits { shown.push(i) }
+    }
+    p.shown = move shown
+    if p.cursor >= p.shown.len() { p.cursor = if p.shown.is_empty() { 0 } else { p.shown.len() - 1 } }
+}
+
+pub fn Picker.selected(p: Picker) -> Option<view PickRow> {
+    if p.cursor >= p.shown.len() { return .None }
+    .Some(p.row(p.shown[p.cursor]))
+}
+
+
+/// The key of the cursor row, when the user has moved from the top.
+priv fn Picker.held(p: Picker) -> Option<str> {
+    if p.cursor == 0 { return .None }
+    let .Some(row) = p.selected() else { return .None }
+    .Some(row.key.clone())
+}
+
+/// Puts the cursor back on the row it was on before new results arrived.
+priv fn Picker.hold(mut p: Picker, held: Option<str>) {
+    p.refilter()
+    let .Some(key) = held else { return }
+    for i in 0..p.shown.len() {
+        if p.row(p.shown[i]).key == key {
+            p.cursor = i
+            return
+        }
+    }
+}
+
+pub fn Picker.receive(mut p: Picker, move news: PickNews) {
+    let held = p.held()
+    match move news {
+        .Loaded { rows } => {
+            p.history = move rows
+            p.complete = true
+        },
+        .Suggested { rows } => {
+            p.suggested = move rows
+            p.suggestions_loaded = true
+            if p.mode == .Suggest { p.waiting = false }
+        },
+        .Meaning { query, rows, note } => {
+            if p.mode != .History || query != p.query { return }
+            p.meaning = move rows
+            p.meant = true
+            p.waiting = false
+            p.status = move note
+        },
+        .Examples { query, all, rows, note } => {
+            if p.mode != .Examples || query != p.query || all != p.all { return }
+            p.examples = move rows
+            p.waiting = false
+            p.status = move note
+        },
+        .Failed { note } => {
+            p.status = move note
+            p.waiting = false
+            p.complete = true
+        },
+    }
+    p.hold(held)
+}
+
+/// Asks for what the mode needs.
+pub fn Picker.enter(mut p: Picker, mode: PickMode) {
+    p.mode = mode
+    p.cursor = 0
+    p.meant = false
+    p.status = ""
+    p.waiting = false
+    if mode == .Suggest && !p.suggestions_loaded {
+        p.waiting = true
+        p.wants.push(.Suggest)
+    }
+    if mode == .Examples { p.ask_examples() }
+    p.refilter()
+}
+
+priv fn Picker.ask_examples(mut p: Picker) {
+    p.waiting = true
+    p.wants.push(.Examples { query: p.query.clone(), all: p.all })
+}
+
+priv fn Picker.edited(mut p: Picker) {
+    p.cursor = 0
+    p.status = ""
+    p.meant = false
+    if p.mode == .History { p.waiting = false }
+    if p.mode == .Examples { p.ask_examples() }
+    p.refilter()
+}
+
+priv fn Picker.type_text(mut p: Picker, text: str) {
+    p.query.push(text)
+    p.edited()
+}
+
+priv fn Picker.erase(mut p: Picker) {
+    if p.query.is_empty() { return }
+    let end = p.query.len() - 1
+    while !p.query.is_char_boundary(end) { end -= 1 }
+    p.query = p.query[0..end].clone()
+    p.edited()
+}
+
+/// The chosen text, or .None without a row.
+pub fn Picker.choose(p: Picker) -> Option<Picked> {
+    let .Some(row) = p.selected() else { return .None }
+    .Some(Picked { mode: p.mode, text: row.insert.clone(), key: row.key.clone(), query: p.query.clone(), semantic: p.meant })
+}
+
+/// One key or paste. Ctrl-C is handled by the screen.
+pub fn Picker.key(mut p: Picker, event: terminal.Event) -> Flow {
+    if event is terminal.Event.Paste { .. } { return .Stay }
+    let .Key { code, mods, .. } = event else { return .Stay }
+    let ctrl = mods & 4 != 0
+    let alt = mods & 2 != 0
+    let count = p.shown.len()
+    let page = list_rows(PICK_ROWS.to_u64())
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'd') { return .Cancel }
+    if code == terminal.KEY_ENTER { return if count == 0 { .Cancel } else { .Done } }
+    if code == terminal.KEY_UP {
+        if p.cursor > 0 { p.cursor -= 1 }
+    } else if code == terminal.KEY_DOWN {
+        if p.cursor + 1 < count { p.cursor += 1 }
+    } else if code == terminal.KEY_PAGE_UP {
+        p.cursor = if p.cursor > page { p.cursor - page } else { 0 }
+    } else if code == terminal.KEY_PAGE_DOWN {
+        if count > 0 { p.cursor = std.num.min(p.cursor + page, count - 1) }
+    } else if code == terminal.KEY_BACKSPACE || (ctrl && code == 'h') {
+        p.erase()
+    } else if ctrl && code == 'u' {
+        p.query = ""
+        p.edited()
+    } else if ctrl && code == 'r' {
+        p.enter(if p.mode == .History { .Suggest } else { .History })
+    } else if ctrl && code == 'o' {
+        p.enter(if p.mode == .Examples { .History } else { .Examples })
+    } else if ctrl && code == 'a' && p.mode == .Examples && p.program.is_some() {
+        p.all = !p.all
+        p.cursor = 0
+        p.ask_examples()
+    } else if code == terminal.KEY_TAB {
+        if p.mode == .History && !p.query.trim().is_empty() {
+            p.waiting = true
+            p.status = ""
+            p.wants.push(.Meaning { query: p.query.clone() })
+        }
+    } else if !ctrl && !alt && code >= 32 && code != 127 && !(code >= 0xE000 && code <= 0xF8FF) {
+        let letter = if code < 128 && mods & 1 != 0 { std.text.ascii_upper(code.to_u8()).to_u32() } else { code }
+        let bytes: Vec<u8> = []
+        push_utf8(mut bytes, letter)
+        p.type_text(std.text.from_utf8(bytes) ?? "")
+    }
+    .Stay
+}
+
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+        return
+    }
+    if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+    }
+    out.push((0x80 | (c & 0x3F)).to_u8())
+}
+
+// ---- view ----
+
+pub fn age_text(seconds: f64) -> str {
+    let s = std.f64.max(seconds, 0.0).to_u64()
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else if s < 1209600 { "${s / 86400}d" } else { "${s / 604800}w" }
+}
+
+/// `directory` with the home folder as `~`, keeping its end when it is long.
+pub fn short_directory(directory: str, home: str) -> str {
+    let out = directory.clone()
+    if !home.is_empty() && directory == home {
+        out = "~"
+    } else if !home.is_empty() && directory.starts_with("$home/") {
+        out = "~${directory[home.len()..directory.len()]}"
+    }
+    if text_width(out) <= 20 { return out }
+    let at = out.len() - 1
+    while at > 0 && (!out.is_char_boundary(at) || text_width(out[at..out.len()].clone()) < 19) { at -= 1 }
+    "…${out[at..out.len()]}"
+}
+
+/// The byte ranges of the query words in `lower`, in order and apart.
+priv fn marks(lower: str, words: [str]) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    for w in words {
+        let at = lower.find(w) catch { NotFound {} => continue }
+        found.push((at, at + w.len()))
+    }
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    found
+}
+
+pub fn pick_view(p: Picker) -> Panel {
+    let words = if p.mode == .Examples || p.meant { [] } else { query_words(p.query) }
+    // The frame scrolls inside these rows exactly as it would inside the whole list.
+    let start = if p.cursor > PICK_ROWS.to_u64() { p.cursor - PICK_ROWS.to_u64() } else { 0 }
+    let end = std.num.min(p.shown.len(), p.cursor + PICK_ROWS.to_u64())
+    let items: Vec<Item> = []
+    for i in start..end {
+        let row = p.row(p.shown[i])
+        let detail = ""
+        if row.at > 0.0 {
+            detail = "${age_text(p.now - row.at)}  ${short_directory(row.directory, p.home)}"
+        }
+        items.push(Item { text: row.label.clone(), detail: move detail, matches: marks(row.lower, words.view_of()), mark: if row.failed { "x" } else { " " } })
+    }
+    let note = p.status.clone()
+    if note.is_empty() && p.selected() is .Some(row) { note = row.note.clone() }
+    let total = if p.mode == .History { p.history.len() } else { p.list_len() }
+    let hints: Vec<Hint> = []
+    if p.mode == .Examples {
+        // The licences of the bundled examples.
+        hints.push(Hint { key: "tldr", label: "CC BY 4.0" })
+        hints.push(Hint { key: "cheat", label: "CC0" })
+        if p.program.is_some() { hints.push(Hint { key: "^A", label: if p.all { "program" } else { "all" } }) }
+    }
+    hints.push(Hint { key: "⏎", label: "insert" })
+    if p.mode == .History { hints.push(Hint { key: "TAB", label: "meaning" }) }
+    hints.push(Hint { key: "^R", label: if p.mode == .History { "suggest" } else { "history" } })
+    if p.mode != .Examples { hints.push(Hint { key: "^O", label: "examples" }) }
+    hints.push(Hint { key: "ESC", label: "cancel" })
+    Panel {
+        title: if p.meant { "meaning" } else if p.mode == .History { "history" } else if p.mode == .Suggest { "suggest" } else { "examples" },
+        japanese: if p.mode == .History { "履歴" } else if p.mode == .Suggest { "提案" } else { "用例" },
+        tabs: ["history", "suggest", "examples"],
+        tab: if p.mode == .History { 0 } else if p.mode == .Suggest { 1 } else { 2 },
+        query: p.query.clone(),
+        items: move items,
+        cursor: p.cursor - start,
+        total,
+        matched: .Some(p.shown.len()),
+        note: move note,
+        busy: p.waiting,
+        hints: move hints,
+    }
+}
+
+// ---- examples ----
+
+priv fn example_source(source: str) -> str { if source == "tldr" { "TLDR    " } else { "CHEAT   " } }
+
+/// The example rows: the best examples, with up to three commands of the user's history after the
+/// third, so that both show at once.
+pub fn example_rows(c: Corpus, hits: [Hit], history: Vec<PickRow>, leading: str) -> Vec<PickRow> {
+    let examples: Vec<PickRow> = []
+    let seen: Set<str> = Set.new()
+    for h in hits {
+        let e = c.examples[h.row]
+        let made = insertion(e.template)
+        if !seen.insert(made.text.clone()) { continue }
+        let label = "${example_source(e.source)}${made.text}"
+        let lower = std.text.ascii_lower_str(label)
+        examples.push(PickRow { key: "${h.row}", insert: join_leading(leading, made.text), label: move label, lower: move lower, note: "${e.program}: ${e.description}" })
+    }
+    let out: Vec<PickRow> = []
+    let first = std.num.min(examples.len(), 3)
+    for i in 0..first { out.push(examples[i].clone()) }
+    for row in history {
+        let label = "HISTORY ${row.label}"
+        let lower = std.text.ascii_lower_str(label)
+        out.push(PickRow { key: row.key.clone(), insert: join_leading(leading, row.insert), label: move label, lower: move lower, directory: row.directory.clone(), at: row.at, failed: row.failed, note: "from your history" })
+    }
+    for i in first..examples.len() { out.push(examples[i].clone()) }
+    out
+}
+
+/// `leading` holds wrappers with a final space; a command that already has them keeps one copy.
+priv fn join_leading(leading: str, command: str) -> str {
+    if leading.is_empty() || command.starts_with(leading) { command.clone() } else { "$leading$command" }
+}
+
+/// The loaded examples and the models that rank them. A missing model ranks by words.
+priv struct Examples {
+    corpus: Corpus
+    installed: Set<str>
+    dense: Vec<ExampleModel> = []
+    /// Why the examples are ranked by words only.
+    notice: str = ""
+}
+
+priv struct ExampleModel {
+    encoder: m2v_bd.Encoder
+    cache: Cache
+    warning: str = ""
+}
+
+priv fn example_model(c: Corpus, cache_dir: str, dir: str) -> ExampleModel needs { std.sys.Fs } fails { NoModel } {
+    let id = model_id(dir)?
+    let encoder = load_dense(dir)?
+    let cache = open_example_cache(c, cache_dir, id, false)
+    let warning = ""
+    if !cache.missing().is_empty() {
+        fill_cache(mut cache, c.texts(), encoder)
+        // A cache that cannot be written only costs time next time.
+        cache.save() catch { std.sys.IoError { kind, .. } => warning = "the example cache was not saved: $kind" }
+    }
+    ExampleModel { encoder: move encoder, cache: move cache, warning: move warning }
+}
+
+/// Where the examples are: `../share/hmm` next to the binary's folder, else `data` in it.
+pub fn data_dir(binary: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(binary) catch { NotFound => "." }
+    let above = std.path.parent(folder) catch { NotFound => "." }
+    let shared = std.path.join(above, "share/hmm")
+    if std.sys.Fs.exists(std.path.join(shared, "tldr"))? { shared } else { std.path.join(folder, "data") }
+}
+
+// ---- background ----
+
+/// What the command line and the shell told the picker.
+pub struct PickSetup {
+    pub database: str
+    /// The model folders, found before the background task starts, which cannot read the environment.
+    pub dense_dir: str
+    pub sparse_dir: Option<str> = .None
+    pub cache: str
+    pub binary: str
+    pub directory: str
+    pub user: str
+    pub session: Option<str> = .None
+    pub path: Option<str> = .None
+    pub off: Set<str> = Set.new()
+    pub now: f64
+    /// The words before `@@`, or the line before the cursor for Ctrl-O.
+    pub line: str = ""
+}
+
+priv fn suggested_rows(setup: PickSetup, history: Vec<PickRow>) -> Vec<PickRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let db = open_store(setup.database)?
+    defer bsqlite.Database.close(move db)
+    let found = suggest(mut db, SuggestRequest {
+        user: setup.user.clone(),
+        directory: setup.directory.clone(),
+        prefix: "",
+        limit: 50,
+        now: setup.now,
+        session: setup.session.clone(),
+        path: setup.path.clone(),
+        off: setup.off.clone(),
+    })?
+    let at: Map<str, u64> = Map.new()
+    for i in 0..history.len() { at.insert(history[i].key.clone(), i) }
+    let out: Vec<PickRow> = []
+    for s in found {
+        let key = command_key(s.command, s.expanded_command)
+        let row = if at.lookup(key.clone()) is .Some(i) { history[i].clone() } else { pick_row(key, "", 0.0, 0) }
+        if s.why is .Some(why) && !why.is_empty() { row.note = why[0].clone() }
+        out.push(move row)
+    }
+    out
+}
+
+/// The meaning search of `search.blood`, as rows.
+priv fn meaning_rows(setup: PickSetup, engine: Engine, history: Vec<PickRow>, query: str, program: Option<str>, limit: u64) -> Vec<PickRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    if !(std.sys.Fs.exists(setup.database) catch { std.sys.IoError {} => false }) { return [] }
+    let db = open_store(setup.database)?
+    defer bsqlite.Database.close(move db)
+    let found = search(mut db, SearchRequest {
+        query: query.clone(),
+        filter: SearchFilter { program: program.clone() },
+        limit,
+        directory: setup.directory.clone(),
+        now: setup.now,
+        user: setup.user.clone(),
+        session: setup.session.clone(),
+        path: setup.path.clone(),
+        off: setup.off.clone(),
+    }, engine)?
+    let at: Map<str, u64> = Map.new()
+    for i in 0..history.len() { at.insert(history[i].key.clone(), i) }
+    let out: Vec<PickRow> = []
+    for h in found {
+        let key = command_key(h.command, h.expanded_command)
+        out.push(if at.lookup(key.clone()) is .Some(i) { history[i].clone() } else { pick_row(key, "", 0.0, 0) })
+    }
+    out
+}
+
+priv fn load_example_set(setup: PickSetup, history: Vec<PickRow>) -> Examples needs { std.sys.Fs } fails { std.sys.IoError, NoExamples } {
+    let corpus = load_examples(data_dir(setup.binary)?, setup.cache, current_platform())?
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for row in history {
+        let parts = command_parts(row.key)
+        let program = program_of(parts.expanded ?? parts.command.clone()) ?? ""
+        if seen.insert(program.clone()) { names.push(move program) }
+    }
+    let installed = installed_programs(corpus, setup.path ?? "", names.view_of())
+    let set = Examples { corpus: move corpus, installed: move installed }
+    try { set.dense.push(example_model(set.corpus, setup.cache, setup.dense_dir)?) } catch {
+        NoModel { message } => set.notice = "ranked by words: $message",
+    }
+    set
+}
+
+priv fn find_examples(setup: PickSetup, set: Examples, engine: Engine, history: Vec<PickRow>, query: str, all: bool) -> PickNews needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let context = line_context(setup.line)
+    let program: Option<str> = if all { .None } else { context.program.clone() }
+    let rows = set.corpus.candidates(program, set.installed)
+    let near: Vec<Hit> = []
+    if !query.trim().is_empty() {
+        for i in 0..set.dense.len() { near = set.dense[i].cache.scan_dense(dense_row(set.dense[i].encoder, query)) }
+    }
+    let prefix: Vec<str> = if all { [] } else { context.prefix_words.clone() }
+    let none: [Hit] = []
+    let hits = rank_examples(set.corpus, rows.view_of(), query, prefix.view_of(), near.view_of(), none, 50)
+    let note = set.notice.clone()
+    for i in 0..set.dense.len() {
+        if note.is_empty() { note = set.dense[i].warning.clone() }
+    }
+    if rows.is_empty() && program.is_some() {
+        note = "no examples for ${program ?? ""}; Ctrl-A searches all installed"
+    }
+    let mine = if query.trim().is_empty() { [] } else { meaning_rows(setup, engine, history, query, program, 3)? }
+    .Examples { query: query.clone(), all, rows: example_rows(set.corpus, hits.view_of(), mine, context.leading), note: move note }
+}
+
+priv fn send(inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker, move news: PickNews) needs { terminal.TermWakeSys } {
+    std.sync.Shared.with_mutex(inbox) { mut n => n.push(move news) }
+    let _ = waker.wake()
+}
+
+priv fn whole_history(path: str) -> Vec<PickRow> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    pick_history(mut db, .None)?
+}
+
+/// The models and examples, loaded when first asked for.
+priv struct PickModels {
+    engines: Vec<Engine> = []
+    sets: Vec<Examples> = []
+}
+
+priv fn answer(setup: PickSetup, mut held: PickModels, history: Vec<PickRow>, want: PickWant) -> PickNews needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error, StoreError, NoExamples } {
+    if want is .Suggest { return .Suggested { rows: suggested_rows(setup, history)? } }
+    if held.engines.is_empty() { held.engines.push(Engine.load(setup.cache, setup.dense_dir, setup.sparse_dir)) }
+    match want {
+        .Meaning { query } => {
+            let rows = meaning_rows(setup, held.engines[0], history, query, .None, 100)?
+            let note = if held.engines[0].notice is .Some(text) { text.clone() } else { "" }
+            .Meaning { query: query.clone(), rows: move rows, note: move note }
+        },
+        .Examples { query, all } => {
+            if held.sets.is_empty() { held.sets.push(load_example_set(setup, history)?) }
+            find_examples(setup, held.sets[0], held.engines[0], history, query, all)?
+        },
+        .Suggest => .Suggested { rows: [] },
+    }
+}
+
+/// Loads the whole history, then does what the screen asks until `closing`.
+priv fn pick_worker(setup: PickSetup, asks: std.sync.Channel<PickWant>, closing: std.sync.Atomic<bool>, inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let history: Vec<PickRow> = []
+    let read: Option<Vec<PickRow>> = try whole_history(setup.database)
+    if read is .Some(rows) {
+        history = rows.clone()
+        send(inbox, waker, .Loaded { rows: rows.clone() })
+    } else {
+        send(inbox, waker, .Failed { note: "cannot read the whole history" })
+    }
+    let held = PickModels {}
+    loop {
+        let want = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        // Only the newest request of a run of typing matters; suggestions are asked once.
+        while true {
+            let .Ok(next) = asks.try_recv() else { break }
+            if (want is .Suggest) && !(next is .Suggest) { reply(setup, mut held, history, want, inbox, waker) }
+            want = move next
+        }
+        if closing.load(std.sync.Ordering.Acquire) { break }
+        reply(setup, mut held, history, want, inbox, waker)
+    }
+}
+
+priv fn reply(setup: PickSetup, mut held: PickModels, history: Vec<PickRow>, want: PickWant, inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let found: Option<PickNews> = try answer(setup, mut held, history, want)
+    send(inbox, waker, found.unwrap_or(.Failed { note: "search failed; 'hmm health' checks the database and data" }))
+}
+
+// ---- entry ----
+
+/// Draws the picker until the user chooses or cancels. `first` holds the newest rows.
+pub fn run_pick(setup: PickSetup, mode: PickMode, query: str, move first: Vec<PickRow>, home: str) -> (ScreenEnd, Option<Picked>) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let context = line_context(setup.line)
+    let picker = Picker { query: query.clone(), history: move first, program: context.program.clone(), all: context.program.is_none(), leading: context.leading.clone(), home: home.clone(), now: setup.now }
+    picker.enter(mode)
+    let asks: std.sync.Channel<PickWant> = std.sync.Channel.new(0)
+    let inbox = std.sync.Shared.new_mutex<Vec<PickNews>>([])
+    defer std.sync.Shared.release_mutex(move inbox)
+    let closing = std.sync.Atomic.new(false)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let chosen: Option<Picked> = .None
+    let end = scope {
+        let task = fork {
+            let news = inbox.share()
+            defer std.sync.Shared.release_mutex(move news)
+            pick_worker(setup, asks, closing, news, waker)
+        }
+        forward(mut picker, asks)
+        let end = run_screen(mut picker, PICK_ROWS, { p => pick_view(p) }, { mut p, move i => {
+            let flow = pick_handle(mut p, move i)
+            forward(mut p, asks)
+            flow
+        } }, inbox, wake)
+        if end == .Done { chosen = picker.choose() }
+        closing.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(asks)
+        std.tasks.Task.join_ok(move task)
+        end
+    }
+    // What is still queued is no longer wanted.
+    std.sync.Channel.release(move asks)
+    (end, move chosen)
+}
+
+priv fn pick_handle(mut p: Picker, move input: Input<PickNews>) -> Flow {
+    match move input {
+        .Term(event) => p.key(event),
+        .Data(news) => {
+            p.receive(move news)
+            .Stay
+        },
+    }
+}
+
+priv fn forward(mut p: Picker, asks: std.sync.Channel<PickWant>) {
+    for want in move std.mem.take(mut p.wants) {
+        // Closed only after the screen ends, when nothing is asked any more.
+        let _ = asks.try_send(move want)
+    }
+}

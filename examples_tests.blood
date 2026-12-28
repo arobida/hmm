@@ -356,3 +356,126 @@ test "the tldr evaluation reaches smcli's mark" {
         }
     }
 }
+
+test "a subcommand page belongs to its program" {
+    let c = small_corpus(["git-reset\tUndo a commit\tgit reset --soft HEAD~1", "apt-get\tUpdate the lists\tapt-get update"])
+    let installed: Set<str> = Set.new()
+    installed.insert("git")
+    installed.insert("apt-get")
+    assert c.candidates(.Some("git"), installed) == [0]
+    assert c.candidates(.Some("apt-get"), installed) == [1]
+    assert c.candidates(.None, installed).len() == 2
+}
+
+// The words of a template, each with its accepted spellings. A `{{[a|b]}}` placeholder accepts
+// either side, any other placeholder is `@`, quotes are dropped, and `HEAD~` is `HEAD~1`. Two
+// templates are equivalent when the words pair up with a shared spelling. tar takes its first
+// flags with or without the dash.
+priv fn spellings(template: str) -> Vec<Vec<str>> {
+    let rest = template.replace("\"", "").replace("'", "")
+    let choices: Vec<Vec<str>> = []
+    let out = ""
+    while rest.contains("{{") {
+        let start = rest.find("{{") ?? 0
+        let end = rest.find_from("}}", start + 2) ?? rest.len()
+        if end == rest.len() { break }
+        let inner = rest[start + 2..end].clone()
+        let word = "@"
+        if inner.starts_with("[") && inner.ends_with("]") && inner.contains("|") {
+            word = "\x01${choices.len()}"
+            choices.push(inner[1..inner.len() - 1].clone().split("|"))
+        }
+        out = "$out${rest[0..start]}$word"
+        rest = rest[end + 2..rest.len()].clone()
+    }
+    let words: Vec<Vec<str>> = []
+    for w in std.text.split_whitespace("$out$rest") {
+        let all: Vec<str> = [if w == "HEAD~" { "HEAD~1" } else { w.clone() }]
+        for i in 0..choices.len() {
+            if w == "\x01$i" { all = choices[i].clone() }
+        }
+        if words.len() == 1 && words[0][0] == "tar" {
+            for i in 0..all.len() {
+                if all[i].starts_with("-") && !all[i].starts_with("--") { all[i] = all[i][1..all[i].len()].clone() }
+            }
+        }
+        words.push(move all)
+    }
+    words
+}
+
+priv fn equivalent(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let shared = false
+        for w in a[i] { shared = shared || b[i].contains(w) }
+        if !shared { return false }
+    }
+    true
+}
+
+// Top one, top three and reciprocal rank sum over every macOS entry: 0 dense only, 1 fused.
+priv fn evaluate_all(dense_dir: str, sparse_dir: str, data: str, cache: str, own_page: bool) needs { std.sys.Fs, std.sys.Stdio } fails { NoModel, NoExamples, std.sys.IoError } {
+    let c = load_examples(data, cache, "osx")?
+    let dense = load_dense(dense_dir)?
+    let documents = load_sparse(sparse_dir, false)?
+    let queries = load_sparse(sparse_dir, true)?
+    let dense_cache = open_example_cache(c, cache, "d", false)
+    fill_cache(mut dense_cache, c.texts(), dense)
+    let sparse_cache = open_example_cache(c, cache, "s", true)
+    fill_cache(mut sparse_cache, c.texts(), documents)
+    let installed: Set<str> = Set.new()
+    for e in c.examples { let _ = installed.insert(example_owner(e)) }
+    let first: Vec<u64> = [0, 0]
+    let top: Vec<u64> = [0, 0]
+    let mrr: Vec<f64> = [0.0, 0.0]
+    let present: u64 = 0
+    for case in EVAL_CASES {
+        let f = case.split("\t")
+        let program = f[0].clone()
+        let expected = spellings(f[2].clone())
+        for e in c.examples {
+            if equivalent(spellings(e.template), expected) { present += 1; break }
+        }
+        let rows = c.candidates(if own_page { .Some(program) } else { Option<str>.None }, installed)
+        let near = dense_cache.scan_dense(dense_row(dense, f[1].clone()))
+        let q = sparse_row(queries, f[1].clone())
+        let ids: Vec<u32> = []
+        for id in q.indices { ids.push(id.to_u32()) }
+        let far = sparse_cache.scan_sparse(ids, q.values)
+        let want = spellings(f[2].clone())
+        for mode in 0u64..2 {
+            let none: [Hit] = []
+            let hits = rank_examples(c, rows.view_of(), f[1], [], near.view_of(), if mode == 0 { none } else { far.view_of() }, 1000)
+            let place: u64 = 0
+            for i in 0..hits.len() {
+                if equivalent(spellings(c.examples[hits[i].row].template), want) { place = i + 1; break }
+            }
+            if place == 1 { first[mode] += 1 }
+            if place > 0 {
+                if place <= 3 { top[mode] += 1 }
+                mrr[mode] += 1.0 / place.to_f64()
+            }
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("tldr: $present/50 expected templates exist in the macOS data\n").view_of())?
+    let names = ["dense", "fused"]
+    let scope = if own_page { "program given" } else { "all entries" }
+    for mode in 0u64..2 {
+        std.sys.Stdio.write_out(std.bytes.of_str("tldr ${c.examples.len()} macOS entries, $scope, ${names[mode]}: top-1 ${first[mode]}/50, top-3 ${top[mode]}/50, MRR ${mrr[mode] / 50.0}\n").view_of())?
+    }
+}
+
+// Skips without both models. Run with --release --show-output to read the scores.
+test "the tldr evaluation over every macOS entry" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        let dense = model_dir("HMM_TEST_DENSE_MODEL", "$home/Dev/Apps/smcli/models/blink-shell")
+        let sparse = model_dir("HMM_TEST_SPARSE_MODEL", sparse_model_dir() ?? "")
+        if std.sys.Fs.exists("$dense/model.safetensors")? && std.sys.Fs.exists("$sparse/model.safetensors")? {
+            let cache = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/hmm-eval-cache"
+            evaluate_all(dense, sparse, "data", cache, false)?
+            evaluate_all(dense, sparse, "data", cache, true)?
+        }
+    }
+}

@@ -58,6 +58,10 @@ pub struct Panel {
     cursor: u64 = 0
     /// How many commands there are, before the query.
     total: u64 = 0
+    /// How many match, when `items` holds only the rows around the cursor.
+    matched: Option<u64> = .None
+    /// One line above the keys: what the cursor row means, or why something is missing.
+    note: str = ""
     /// Still loading: a moving bar.
     busy: bool = false
     hints: Vec<Hint> = []
@@ -138,7 +142,7 @@ priv fn head(f: Panel, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
     let line: Vec<Span> = []
     let left = width
     put(mut line, mut left, " ${f.number} ${f.title.upper()} ", plate(c, colors))
-    let count = "${f.items.len()}/${f.total}"
+    let count = "${f.matched ?? f.items.len()}/${f.total}"
     let room = text_width(count) + 1
     let tabs_width: u64 = 0
     for i in 0..f.tabs.len() { tabs_width += text_width(f.tabs[i]) + 3 }
@@ -258,7 +262,9 @@ pub fn frame(f: Panel, width: u64, height: u64, colors: Colors, beat: u64) -> Ve
     if height == 0 { return out }
     if height >= 3 { out.push(head(f, width, c, colors)) }
     out.push(query_line(f.query, width, c))
-    let rows = list_rows(height)
+    let space = list_rows(height)
+    let noted = !f.note.is_empty() && space > 2
+    let rows = if noted { space - 1 } else { space }
     let end = if f.busy && rows > 0 { rows - 1 } else { rows }
     // The cursor row stays in view: the list scrolls once the cursor passes its end.
     let top = if end > 0 && f.cursor >= end { f.cursor - end + 1 } else { 0 }
@@ -271,6 +277,12 @@ pub fn frame(f: Panel, width: u64, height: u64, colors: Colors, beat: u64) -> Ve
         }
     }
     if f.busy && rows > 0 { out.push(loading(beat, width, c)) }
+    if noted {
+        let line: Vec<Span> = []
+        let left = width
+        put(mut line, mut left, "   ${cut(clean(f.note), if width > 3 { width - 3 } else { 0 })}", muted(c))
+        out.push(line)
+    }
     if height >= 5 { out.push(foot(f.hints, width, c)) }
     out
 }

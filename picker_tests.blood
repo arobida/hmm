@@ -1,0 +1,152 @@
+namespace hmm
+
+priv fn fixture_rows() -> Vec<PickRow> {
+    [
+        pick_row(command_key("gst", .Some("git status --short")), "/h/dev", 100.0, 0),
+        pick_row("cargo test", "/h/dev", 90.0, 1),
+        pick_row("echo héllo", "/tmp", 80.0, 0),
+    ]
+}
+
+priv fn fixture_picker() -> Picker {
+    let p = Picker { now: 160.0, home: "/h" }
+    p.receive(.Loaded { rows: fixture_rows() })
+    p
+}
+
+priv fn press_key(mut p: Picker, code: u32, mods: u8) -> Flow {
+    p.key(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS })
+}
+
+priv fn type_word_keys(mut p: Picker, word: str) {
+    for c in word.chars() { let _ = press_key(mut p, c, 0) }
+}
+
+priv fn chosen_text(p: Picker) -> str {
+    if p.choose() is .Some(picked) { picked.text.clone() } else { "" }
+}
+
+test "an alias row shows its expansion and inserts its name" {
+    let row = pick_row(command_key("gst", .Some("git status --short")), "/h", 1.0, 0)
+    assert row.label == "gst  ↦  git status --short"
+    assert row.insert == "gst"
+}
+
+test "typing keeps the rows that hold every word, in any case" {
+    let p = fixture_picker()
+    type_word_keys(mut p, "STATUS git")
+    assert pick_view(p).matched == .Some(1) && chosen_text(p) == "gst"
+    let _ = press_key(mut p, 'u', 4)
+    assert pick_view(p).matched == .Some(3)
+}
+
+test "backspace removes a whole character" {
+    let p = fixture_picker()
+    type_word_keys(mut p, "hé")
+    let _ = press_key(mut p, terminal.KEY_BACKSPACE, 0)
+    assert p.query == "h"
+}
+
+test "Enter and Esc end the picker, and Enter on nothing cancels" {
+    let p = fixture_picker()
+    assert press_key(mut p, terminal.KEY_ENTER, 0) == .Done
+    assert press_key(mut p, terminal.KEY_ESCAPE, 0) == .Cancel
+    type_word_keys(mut p, "zzzz")
+    assert press_key(mut p, terminal.KEY_ENTER, 0) == .Cancel
+}
+
+test "Ctrl-R flips between history and suggestions, which load once" {
+    let p = fixture_picker()
+    let _ = press_key(mut p, 'r', 4)
+    assert p.mode == .Suggest && p.wants.len() == 1
+    p.receive(.Suggested { rows: fixture_rows() })
+    let _ = press_key(mut p, 'r', 4)
+    let _ = press_key(mut p, 'r', 4)
+    assert p.mode == .Suggest && p.wants.len() == 1
+}
+
+test "Ctrl-O opens the examples and asks for the typed question" {
+    let p = fixture_picker()
+    type_word_keys(mut p, "undo")
+    let _ = press_key(mut p, 'o', 4)
+    assert p.mode == .Examples
+    assert p.wants[0] is .Examples { .. }
+}
+
+test "Tab asks for the meaning only with a query, and old answers are dropped" {
+    let p = fixture_picker()
+    let _ = press_key(mut p, terminal.KEY_TAB, 0)
+    assert p.wants.is_empty()
+    type_word_keys(mut p, "test")
+    let _ = press_key(mut p, terminal.KEY_TAB, 0)
+    assert p.wants.len() == 1
+    p.receive(.Meaning { query: "other", rows: [], note: "" })
+    assert !p.meant
+    p.receive(.Meaning { query: "test", rows: fixture_rows(), note: "" })
+    assert p.meant && pick_view(p).matched == .Some(3)
+    if p.choose() is .Some(picked) { assert picked.semantic } else { assert false }
+    type_word_keys(mut p, "s")
+    assert !p.meant
+}
+
+test "the cursor stays on its row when more history arrives" {
+    let p = Picker {}
+    let first = fixture_rows()
+    let _ = first.pop() catch { NotFound {} => return }
+    p.receive(.Loaded { rows: move first })
+    let _ = press_key(mut p, terminal.KEY_DOWN, 0)
+    let more = fixture_rows()
+    more.sort_by({ a, b => a.at.to_u64().cmp(b.at.to_u64()) })
+    p.receive(.Loaded { rows: move more })
+    assert chosen_text(p) == "cargo test"
+}
+
+test "rows show age, directory and a mark for a failure" {
+    let panel = pick_view(fixture_picker())
+    assert panel.items[0].detail == "1m  ~/dev" && panel.items[0].mark == " "
+    assert panel.items[1].mark == "x"
+    assert panel.total == 3 && panel.matched == .Some(3)
+}
+
+test "a long directory keeps its end" {
+    assert short_directory("/h", "/h") == "~"
+    let long = short_directory("/srv/a-very-long-folder-name/and/the/last-part", "/h")
+    assert long.starts_with("…") && long.ends_with("last-part") && text_width(long) <= 20
+}
+
+test "a learned pick is stored, but never a secret typed as a query" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d")?
+        let db = open_store("/d/history.db")?
+        defer bsqlite.Database.close(move db)
+        let filter = CaptureFilter.new([], ["^/private"], true)?
+        let picked = Picked { mode: .History, text: "cargo test", key: "cargo test", query: "  run   tests ", semantic: true }
+        assert record_pick(mut db, picked, "/h", filter, 5.0)?
+        let secret = Picked { mode: .History, text: "cargo test", key: "cargo test", query: "sk-proj-AAAAAAAAAAAAAAAAAAAAAAAA", semantic: false }
+        assert !record_pick(mut db, secret, "/h", filter, 6.0)?
+        assert !record_pick(mut db, picked, "/private/x", filter, 7.0)?
+        let rows = db.query("select query, kind from command_selections")?
+        assert rows.len() == 1
+        assert text_at(rows, 0, 0)? == "run tests" && text_at(rows, 0, 1)? == "search"
+    }
+}
+
+test "history loads unique commands, newest first, without hmm's own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/d")?
+        let db = open_store("/d/history.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("insert into sessions (id, user, host, shell) values ('s', 'u', 'h', 'zsh')")?
+        let _ = db.exec("insert into commands (session, started_at, directory, command, exit_code) values ('s', 1, '/', 'ls', 0), ('s', 2, '/', 'make', 0), ('s', 3, '/', 'ls', 1), ('s', 4, '/', 'hmm pick', 0)")?
+        let rows = pick_history(mut db, .None)?
+        assert rows.len() == 2 && rows[0].insert == "ls" && rows[0].failed && rows[1].insert == "make"
+    }
+}
+
+test "example rows keep wrappers and show both sources" {
+    let c = small_corpus(["git\tUndo the last commit\tgit reset --soft HEAD~1", "git\tShow a commit\tgit show {{commit}}"])
+    let rows = example_rows(c, [Hit { row: 0, score: 1.0 }, Hit { row: 1, score: 0.5 }], [pick_row("git commit --amend", "/h", 1.0, 0)], "sudo ")
+    assert rows[0].insert == "sudo git reset --soft HEAD~1" && rows[0].label == "TLDR    git reset --soft HEAD~1"
+    assert rows[1].insert == "sudo git show @"
+    assert rows[2].label == "HISTORY git commit --amend" && rows[2].insert == "sudo git commit --amend"
+}

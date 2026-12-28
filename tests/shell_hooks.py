@@ -34,7 +34,7 @@ WRAPPER = """namespace hmm
 pub fn main() fails { std.sys.IoError, ShellError } {
     provide { std.sys.Host } {
         let a = std.os.args()
-        let out = shell_init(a[0], a[1])?
+        let out = shell_init(a[0], a[1], Config {}, "/nonexistent")?
         std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
     }
 }
@@ -397,6 +397,7 @@ def generate(binary, base):
         package.mkdir()
         (package / "package.blood").write_text('Package {\n    name: "hmm"\n    version: "0.1.0"\n    entry: "hmm.main"\n}\n')
         shutil.copy(ROOT / "shell.blood", package)
+        shutil.copy(ROOT / "config.blood", package)
         (package / "main.blood").write_text(WRAPPER)
         subprocess.run(["blood", "build"], cwd=package, check=True, capture_output=True, timeout=40)
         command = [str(package / "hmm")]

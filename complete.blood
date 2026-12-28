@@ -1,0 +1,101 @@
+namespace hmm
+
+// `@` path completion (port of smcli's complete.rs and the file-or-folder rule of cli/pick.rs).
+
+/// The typed word without its `@`, or `.None` when completion does not apply to it.
+pub fn at_word(word: str) -> Option<str> {
+    if !word.starts_with("@") { return .None }
+    .Some(word[1..word.len()].clone())
+}
+
+/// What to offer after `command`. `runs` holds, per recent run of the same program (newest first), how many of
+/// its path arguments are folders and how many are files; the last 20 decide by majority.
+pub fn completion_mode(command: Option<str>, runs: [(u64, u64)]) -> ScanMode {
+    let typed = command ?? return .All
+    let parts = typed.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name == "cd" || name == "pushd" || name == "popd" || name == "z" || name == "rmdir" || name == "mkdir" { return .Dirs }
+    let dirs: u64 = 0
+    let files: u64 = 0
+    let n = if runs.len() < 20 { runs.len() } else { 20 }
+    for i in 0..n {
+        let (d, f) = runs[i]
+        dirs += d
+        files += f
+    }
+    if dirs > files { .Dirs } else if files > dirs { .Files } else { .All }
+}
+
+pub struct CompletionRequest {
+    pub cwd: str
+    pub home: str
+    /// Without the `@`.
+    pub word: str
+    pub mode: ScanMode = .All
+    pub user_ignore: str = ""
+    /// Scores keyed relative to `cwd` (`file_scores`).
+    pub picks: Map<str, f64> = Map.new()
+    pub limit: u64 = 100
+}
+
+/// Folders to read at most this deep, and this many entries, as smcli does without its index.
+priv const COMPLETE_DEPTH: u64 = 6
+priv const COMPLETE_ENTRIES: u64 = 20000
+
+priv struct Completion {
+    path: str
+    tier: u64
+    pick: f64
+}
+
+priv fn subsequence_of(needle: str, hay: str) -> bool {
+    fuzzy.is_subseq(std.text.ascii_lower_str(needle), hay, .Fold)
+}
+
+priv fn completion_order(a: Completion, b: Completion) -> std.Ordering {
+    if a.tier != b.tier { return if a.tier < b.tier { .Less } else { .Greater } }
+    if a.pick > b.pick { return .Less }
+    if a.pick < b.pick { return .Greater }
+    if a.path.len() != b.path.len() { return if a.path.len() < b.path.len() { .Less } else { .Greater } }
+    if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater }
+}
+
+/// Candidates for a word, best first, unquoted. Names that could run code when the shell evaluates them are
+/// left out.
+pub fn complete_paths(move request: CompletionRequest) -> Vec<str> needs { std.sys.Fs } {
+    if request.limit == 0 { return [] }
+    let scan = Scan.open(
+        request.cwd,
+        ScanOptions {
+            home: request.home.clone(),
+            mode: request.mode,
+            user_ignore: request.user_ignore.clone(),
+            limit: COMPLETE_ENTRIES,
+            skip_hidden_dirs: true,
+            max_depth: COMPLETE_DEPTH,
+        },
+    )
+    let word = request.word.clone()
+    let glob = word.contains("*") || word.contains("?") || word.contains("[")
+    let hits: Vec<Completion> = []
+    while !scan.done {
+        let batch = scan.next()
+        for i in 0..batch.len() {
+            let is_dir = batch[i].ends_with("/")
+            let bare = if is_dir { batch[i][0..batch[i].len() - 1].clone() } else { batch[i].clone() }
+            let fits = word.is_empty() || (if glob { glob_match(word, bare) } else { subsequence_of(word, bare) })
+            if !fits || !insertable_name(bare) { continue }
+            let parts = bare.split("/")
+            let tier = if glob || word.is_empty() || subsequence_of(word, parts[parts.len() - 1]) { 0 } else { 1 }
+            let pick = request.picks.lookup(bare) ?? 0.0
+            hits.push(Completion { path: batch[i].clone(), tier, pick })
+        }
+    }
+    hits.sort_by(completion_order)
+    let out: Vec<str> = []
+    for i in 0..hits.len() {
+        if out.len() >= request.limit { break }
+        out.push(hits[i].path.clone())
+    }
+    out
+}

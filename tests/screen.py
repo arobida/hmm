@@ -466,4 +466,5 @@ def trap(work, name):
     print(f"ok {name}: {last}")
 
 
-main()
+if __name__ == "__main__":
+    main()

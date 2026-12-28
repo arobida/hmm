@@ -30,6 +30,10 @@ pub enum Action {
     Reindex { download: bool },
     Indexes { prune: bool, json: bool },
     Health { json: bool },
+    /// `mode` is "history", "suggest" or "tldr".
+    Pick { mode: str, query: str },
+    /// `keys` is "" to ask; `potion` is "" for the bundled model.
+    Init { keys: Option<str>, potion: Option<str> },
 }
 
 @derive(std.Show, std.Eq)
@@ -51,12 +55,14 @@ pub fn help_text(topic: str) -> str {
         "indexes" => "usage: hmm indexes [--prune] [--json]\n\nLists the search caches. --prune deletes those of other models.\n",
         "health" => "usage: hmm health [--json]\n\nChecks the paths, config, database, models and cache.\n",
         "context" => "usage: hmm context [--dir PATH] [--json]\n\nShows the repository and projects of the directory.\n",
-        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  search      search the history\n  reindex     rebuild the search cache\n  indexes     list or remove search caches\n  health      check the installation\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
+        "pick" => "usage: hmm pick [--suggest | --tldr] [--] [QUERY...]\n\nOpens the inline picker and prints the chosen command; it never runs it.\n--suggest starts with suggestions, --tldr with command examples.\n",
+        "init" => "usage: hmm init [--keys LIST|none] [--potion DIR | --default]\n\nWrites the config. LIST is up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o; all are off by\ndefault. --potion names another dense model, --default the bundled one.\n",
+        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  search      search the history\n  reindex     rebuild the search cache\n  indexes     list or remove search caches\n  health      check the installation\n  pick        choose a command at the prompt\n  init        choose keys and the model\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
     }
 }
 
 priv fn is_topic(name: str) -> bool {
-    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context" || name == "search" || name == "reindex" || name == "indexes" || name == "health"
+    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context" || name == "search" || name == "reindex" || name == "indexes" || name == "health" || name == "pick" || name == "init"
 }
 
 priv fn usage(message: str) -> Action fails { UsageError } {
@@ -84,7 +90,14 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
         return usage("unknown command; see 'hmm help'")?
     }
     // The values of `record` are the user's data, so only a lone --help asks for help there.
-    if (command == "record" && rest.len() == 1 && rest[0] == "--help") || (command != "record" && rest.contains("--help")) {
+    let flags = if command == "pick" && rest.contains("--") {
+        let end: u64 = 0
+        while rest[end] != "--" { end += 1 }
+        rest.slice(0, end)
+    } else {
+        rest.slice(0, rest.len())
+    }
+    if (command == "record" && rest.len() == 1 && rest[0] == "--help") || (command != "record" && flags.contains("--help")) {
         return Action.Help { topic: command.clone() }
     }
     match command {
@@ -129,6 +142,8 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
             }
             Action.Indexes { prune, json }
         },
+        "pick" => parse_pick(rest)?,
+        "init" => parse_init(rest)?,
         "health" => {
             if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--json") {
                 return usage("usage: hmm health [--json]")?
@@ -457,4 +472,47 @@ priv fn history_entry(c: Command, run_count: u64) -> HistoryEntry {
         pipestatus: move pipestatus,
         flags: move flags,
     }
+}
+
+priv fn parse_pick(rest: Vec<str>) -> Action fails { UsageError } {
+    let mode = "history"
+    let words: Vec<str> = []
+    let plain = false
+    for word in rest {
+        if plain {
+            words.push(word.clone())
+        } else if word == "--" {
+            plain = true
+        } else if (word == "--suggest" || word == "--tldr") && mode == "history" {
+            mode = word[2..word.len()].clone()
+        } else if word.starts_with("-") {
+            return usage("usage: hmm pick [--suggest | --tldr] [--] [QUERY...]")?
+        } else {
+            words.push(word.clone())
+        }
+    }
+    Action.Pick { mode: move mode, query: std.text.join(words, " ") }
+}
+
+priv fn parse_init(rest: Vec<str>) -> Action fails { UsageError } {
+    let keys: Option<str> = .None
+    let potion: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let value = rest.get_cloned(i + 1) ?? ""
+        let given = !value.is_empty() && !value.starts_with("-")
+        if rest[i] == "--keys" && keys.is_none() {
+            keys = .Some(if given { value.clone() } else { "" })
+            i += if given { 2 } else { 1 }
+        } else if rest[i] == "--potion" && potion.is_none() && given {
+            potion = .Some(value.clone())
+            i += 2
+        } else if rest[i] == "--default" && potion.is_none() {
+            potion = .Some("")
+            i += 1
+        } else {
+            return usage("usage: hmm init [--keys LIST|none] [--potion DIR | --default]")?
+        }
+    }
+    Action.Init { keys: move keys, potion: move potion }
 }
