@@ -1,0 +1,453 @@
+// Command examples from tldr-pages (CC BY 4.0, data/tldr/LICENSE.md) and cheat/cheatsheets
+// (CC0 1.0, data/cheat/LICENSE.txt), after smcli's tldr.rs, cheat.rs, commands.rs and cli/tldr.rs.
+// Templates are data: nothing here runs a program.
+namespace hmm
+
+// Separators of the compact cache; they are removed from every value.
+const EXAMPLE_ROW: str = "\x1e"
+const EXAMPLE_FIELD: str = "\x1f"
+const EXAMPLE_MAGIC: str = "HMMEX1"
+
+@derive(std.Show, std.Eq)
+pub struct Example {
+    pub program: str
+    pub description: str
+    pub template: str
+    /// "tldr" (CC BY 4.0) or "cheat" (CC0 1.0).
+    pub source: str
+}
+
+pub struct Corpus {
+    /// Sorted by program, then description.
+    pub examples: Vec<Example>
+    // True for a cheat example of a program that tldr has: it is never offered.
+    priv shadowed: Vec<bool>
+    pub tldr_commit: str
+    /// Empty without cheat data.
+    pub cheat_commit: str
+    pub tldr_count: u64
+    pub cheat_count: u64
+    /// Why cheat data was left out. tldr alone still works.
+    pub cheat_error: Option<str> = .None
+}
+
+/// The required tldr data is missing or damaged.
+pub struct NoExamples { pub message: str }
+
+@derive(std.Json)
+struct ExampleHeader {
+    version: u64
+    tldr_commit: Option<str> = .None
+    cheat_commit: Option<str> = .None
+}
+
+@derive(std.Json)
+struct ExampleLine {
+    program: str
+    platform: str
+    description: str
+    template: str
+}
+
+struct RawExample {
+    example: Example
+    shadowed: bool
+}
+
+/// The platform name of tldr pages for this system.
+pub fn current_platform() -> str {
+    if std.os.target() is .MacOs { "osx" } else { "linux" }
+}
+
+priv fn plain_value(value: str) -> str {
+    if !value.contains(EXAMPLE_ROW) && !value.contains(EXAMPLE_FIELD) { return value.clone() }
+    value.replace(EXAMPLE_ROW, " ").replace(EXAMPLE_FIELD, " ")
+}
+
+priv fn data_text(path: str) -> str needs { std.sys.Fs } fails { NoExamples } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail NoExamples { message: "$path: ${kind.message()}" },
+        std.Malformed { .. } => fail NoExamples { message: "$path: not UTF-8" },
+    }
+}
+
+// The commit of the data and its examples for `platform`.
+priv fn parse_examples(text: str, source: str, platform: str, path: str) -> (str, Vec<Example>) fails { NoExamples } {
+    let commit = ""
+    let out: Vec<Example> = []
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        if line.trim().is_empty() { continue }
+        if commit.is_empty() {
+            let header = std.json.decode<ExampleHeader>(line.clone()) catch {
+                std.json.Bad { .. } => fail NoExamples { message: "$path: invalid header" },
+            }
+            let named = if source == "tldr" { header.tldr_commit.clone() } else { header.cheat_commit.clone() }
+            commit = plain_value(named ?? "")
+            if header.version != 1 || commit.is_empty() {
+                fail NoExamples { message: "$path: unsupported version or no commit" }
+            }
+            continue
+        }
+        let entry = std.json.decode<ExampleLine>(line.clone()) catch {
+            std.json.Bad { .. } => fail NoExamples { message: "$path: invalid entry on line $number" },
+        }
+        if entry.platform != "common" && entry.platform != platform { continue }
+        out.push(Example {
+            program: plain_value(entry.program),
+            description: plain_value(entry.description),
+            template: plain_value(entry.template),
+            source: source.clone(),
+        })
+    }
+    if commit.is_empty() { fail NoExamples { message: "$path: empty" } }
+    (commit, move out)
+}
+
+priv fn raw_order(a: RawExample, b: RawExample) -> std.Ordering {
+    let x = a.example.program.cmp(b.example.program)
+    if !(x is .Equal) { return x }
+    let y = a.example.description.cmp(b.example.description)
+    if !(y is .Equal) { return y }
+    a.example.source.cmp(b.example.source)
+}
+
+priv fn build_corpus(tldr: str, cheat: str, platform: str, tldr_path: str, cheat_path: str) -> Corpus fails { NoExamples } {
+    let (tldr_commit, main) = parse_examples(tldr, "tldr", platform, tldr_path)?
+    let tldr_count = main.len()
+    let covered: Set<str> = Set.new()
+    let rows: Vec<RawExample> = []
+    for example in main {
+        covered.insert(example.program.clone())
+        rows.push(RawExample { example: example.clone(), shadowed: false })
+    }
+    let cheat_commit = ""
+    let cheat_count: u64 = 0
+    let cheat_error: Option<str> = .None
+    try {
+        let (commit, extra) = parse_examples(cheat, "cheat", platform, cheat_path)?
+        cheat_commit = commit.clone()
+        cheat_count = extra.len()
+        for example in extra {
+            rows.push(RawExample { example: example.clone(), shadowed: covered.contains(example.program.clone()) })
+        }
+    } catch {
+        NoExamples { message } => { cheat_error = .Some(message) }
+    }
+    rows.sort_by(raw_order)
+    let examples: Vec<Example> = Vec.with_capacity(rows.len())
+    let shadowed: Vec<bool> = Vec.with_capacity(rows.len())
+    for row in rows {
+        examples.push(row.example.clone())
+        shadowed.push(row.shadowed)
+    }
+    Corpus { examples, shadowed, tldr_commit, cheat_commit, tldr_count, cheat_count, cheat_error }
+}
+
+priv fn encode_corpus(c: Corpus, key: str) -> str {
+    let rows: Vec<str> = Vec.with_capacity(c.examples.len())
+    for i in 0..c.examples.len() {
+        let e = c.examples[i]
+        let flag = if e.source == "tldr" { "t" } else if c.shadowed[i] { "s" } else { "c" }
+        rows.push("$flag$EXAMPLE_FIELD${e.program}$EXAMPLE_FIELD${e.description}$EXAMPLE_FIELD${e.template}")
+    }
+    let body = std.text.join(rows, EXAMPLE_ROW)
+    let sum = std.hash.xxh64(std.bytes.of_str(body), 0)
+    let head = std.text.join([EXAMPLE_MAGIC, key.clone(), "$sum", c.tldr_commit.clone(), c.cheat_commit.clone()], EXAMPLE_FIELD)
+    "$head$EXAMPLE_ROW$body"
+}
+
+// `None` for a cache of other data or a damaged one.
+priv fn decode_corpus(text: str, key: str) -> Option<Corpus> {
+    if !text.contains(EXAMPLE_ROW) { return .None }
+    let cut = text.find(EXAMPLE_ROW) ?? 0
+    let head = text[0..cut].clone().split(EXAMPLE_FIELD)
+    if head.len() != 5 || head[0] != EXAMPLE_MAGIC || head[1] != key { return .None }
+    let body = text[cut + 1..text.len()].clone()
+    if head[2] != "${std.hash.xxh64(std.bytes.of_str(body), 0)}" { return .None }
+    let examples: Vec<Example> = []
+    let shadowed: Vec<bool> = []
+    let tldr_count: u64 = 0
+    for row in body.split(EXAMPLE_ROW) {
+        let f = row.split(EXAMPLE_FIELD)
+        if f.len() != 4 { return .None }
+        let tldr = f[0] == "t"
+        if tldr { tldr_count += 1 }
+        shadowed.push(f[0] == "s")
+        examples.push(Example { program: f[1].clone(), description: f[2].clone(), template: f[3].clone(), source: if tldr { "tldr" } else { "cheat" } })
+    }
+    let cheat_count = examples.len() - tldr_count
+    .Some(Corpus { examples, shadowed, tldr_commit: head[3].clone(), cheat_commit: head[4].clone(), tldr_count, cheat_count })
+}
+
+priv fn store_corpus(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Loads `tldr/tldr.jsonl` and `cheat/cheat.jsonl` under `data_dir` for `common` and `platform`.
+/// A compact copy in `cache_dir`, keyed by the content of both files, skips the JSON parse.
+pub fn load_examples(data_dir: str, cache_dir: str, platform: str) -> Corpus needs { std.sys.Fs } fails { NoExamples } {
+    let tldr_path = std.path.join(data_dir, "tldr/tldr.jsonl")
+    let cheat_path = std.path.join(data_dir, "cheat/cheat.jsonl")
+    let tldr = data_text(tldr_path)?
+    let cheat = data_text(cheat_path) ?? ""
+    let key = "$platform-${std.hash.xxh64(std.bytes.of_str(tldr), std.hash.xxh64(std.bytes.of_str(cheat), 0))}"
+    let cache = std.path.join(cache_dir, "examples-$platform.cache")
+    let stored = std.sys.Fs.read_text(cache) ?? ""
+    if decode_corpus(stored, key) is .Some(found) { return found.clone() }
+    let corpus = build_corpus(tldr, cheat, platform, tldr_path, cheat_path)?
+    // A damaged cheat file is not cached, so that its error stays visible.
+    if corpus.cheat_error is .None {
+        // The cache only saves time, so a failed write is ignored.
+        let _ = store_corpus(cache_dir, cache, encode_corpus(corpus, key)) ?? ()
+    }
+    corpus
+}
+
+/// Which programs with an example are installed: an executable file in a folder of `path_value`
+/// (the value of `PATH`), or a name in `history`. Relative folders are not searched.
+pub fn installed_programs(c: Corpus, path_value: str, history: [str]) -> Set<str> needs { std.sys.Fs } {
+    let wanted: Set<str> = Set.new()
+    for e in c.examples { wanted.insert(e.program.clone()) }
+    let found: Set<str> = Set.new()
+    for name in history {
+        if wanted.contains(name.clone()) { found.insert(name.clone()) }
+    }
+    for folder in path_value.split(":") {
+        if !folder.starts_with("/") { continue }
+        let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            if !wanted.contains(entry.name.clone()) || found.contains(entry.name.clone()) { continue }
+            if is_executable("$folder/${entry.name}") { found.insert(entry.name.clone()) }
+        }
+    }
+    found
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError {} => return false }
+    // Mode 0 means the file system does not track permissions.
+    info.kind == std.sys.FileKind.File && (info.mode == 0 || info.mode.to_u64() & 73 != 0)
+}
+
+/// What the text before the question says about the command.
+pub struct LineContext {
+    /// Wrappers to keep in front of the inserted command, with a final space.
+    pub leading: str
+    pub program: Option<str>
+    /// The program and the words after it. A template that starts with them ranks higher.
+    pub prefix_words: Vec<str>
+}
+
+pub fn line_context(line: str) -> LineContext {
+    let leading = ""
+    let program: Option<str> = .None
+    let prefix_words: Vec<str> = []
+    for word in std.text.split_whitespace(line) {
+        if program is .Some(_) {
+            prefix_words.push(word.clone())
+        } else if word == "sudo" || word == "env" || word == "command" {
+            leading = "$leading$word "
+        } else {
+            let parts = word.split("/")
+            let name = parts[parts.len() - 1].clone()
+            program = .Some(name.clone())
+            prefix_words.push(name)
+        }
+    }
+    LineContext { leading, program, prefix_words }
+}
+
+/// Rows of `c.examples` to rank: those of `program`, or of every installed program.
+pub fn Corpus.candidates(c: Corpus, program: Option<str>, installed: Set<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.examples.len() {
+        if c.shadowed[i] { continue }
+        let name = c.examples[i].program.clone()
+        if program is .Some(wanted) && name != wanted { continue }
+        if installed.contains(name) { out.push(i) }
+    }
+    out
+}
+
+/// Opens the vector cache of model `id` for the descriptions. Its row numbers are those of
+/// `c.examples`. Fill the missing rows with `fill_cache(cache, c.texts(), enc)`, then save.
+pub fn open_example_cache(c: Corpus, cache_dir: str, id: str, sparse: bool) -> Cache needs { std.sys.Fs } {
+    Cache.open(std.path.join(cache_dir, "examples"), id, sparse, c.texts())
+}
+
+pub fn Corpus.texts(c: Corpus) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(c.examples.len())
+    for e in c.examples { out.push(e.description.clone()) }
+    out
+}
+
+priv fn prefix_matches(e: Example, prefix: [str]) -> bool {
+    if prefix.is_empty() { return false }
+    let words = std.text.split_whitespace(e.template)
+    // A prefix that does not start with the program is matched after the first word.
+    let skip = if prefix[0] == e.program { 0u64 } else { 1u64 }
+    if words.len() < prefix.len() + skip { return false }
+    for i in 0..prefix.len() {
+        if words[i + skip] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn prefix_bonus(e: Example, prefix: [str]) -> f64 {
+    if prefix_matches(e, prefix) { 0.05 } else { 0.0 }
+}
+
+// Without a model: the number of query words in the description and template.
+priv fn word_hits(c: Corpus, rows: [u64], query: str, prefix: [str]) -> Vec<Hit> {
+    let words: Set<str> = Set.new()
+    for w in std.text.split_whitespace(query.lower()) { words.insert(w.clone()) }
+    let hits: Vec<Hit> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let e = c.examples[row]
+        let score = prefix_bonus(e, prefix)
+        if !words.is_empty() {
+            let seen: Set<str> = Set.new()
+            for w in std.text.split_whitespace("${e.description} ${e.template}".lower()) {
+                if words.contains(w.clone()) && !seen.contains(w.clone()) {
+                    seen.insert(w.clone())
+                    score += 1.0
+                }
+            }
+        }
+        hits.push(Hit { row, score })
+    }
+    hits.sort_by(hit_order)
+    hits
+}
+
+/// The best `k` of `rows` for `query`. `dense` and `sparse` are scans of the example caches
+/// (`cache.scan_dense`, `cache.scan_sparse`); leave a list empty without that model. With
+/// neither, or an empty query, the rank is by shared words.
+pub fn rank_examples(c: Corpus, rows: [u64], query: str, prefix: [str], dense: [Hit], sparse: [Hit], k: u64) -> Vec<Hit> {
+    let wanted: Set<u64> = Set.new()
+    for row in rows { wanted.insert(row) }
+    let near: Vec<Hit> = []
+    let far: Vec<Hit> = []
+    if !query.trim().is_empty() {
+        for h in dense {
+            if wanted.contains(h.row) { near.push(Hit { row: h.row, score: h.score + prefix_bonus(c.examples[h.row], prefix) }) }
+        }
+        for h in sparse {
+            if wanted.contains(h.row) { far.push(Hit { row: h.row, score: h.score * (1.0 + prefix_bonus(c.examples[h.row], prefix)) }) }
+        }
+    }
+    if near.is_empty() && far.is_empty() {
+        let hits = word_hits(c, rows, query, prefix)
+        return hits.slice(0, std.num.min(k, hits.len()))
+    }
+    let programs: Set<str> = Set.new()
+    for row in rows { programs.insert(c.examples[row].program.clone()) }
+    let ranked = fuse(query_alpha(query, programs), move near, move far, rows.len(), k)
+    // Rows that no list holds follow in order, so that the whole selection can be browsed.
+    if ranked.len() < k {
+        for h in ranked { wanted.remove(h.row) }
+        for row in rows {
+            if ranked.len() >= k { break }
+            if wanted.contains(row) { ranked.push(Hit { row, score: 0.0 }) }
+        }
+    }
+    ranked
+}
+
+/// A template as text for the prompt.
+@derive(std.Show, std.Eq)
+pub struct Insertion {
+    pub text: str
+    /// Byte offset of the first `@` that stands for a placeholder.
+    pub cursor: Option<u64> = .None
+}
+
+// Control characters and the marks that reorder displayed text must not reach a live prompt.
+// A tab or line break becomes a space: smcli assigns it to the line buffer, where it does not
+// run; a space also cannot run when the text is pasted.
+priv fn prompt_safe(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        let size = 0u64
+        let space = false
+        if b < 32 || b == 127 {
+            size = 1
+            space = b == 9 || b == 10 || b == 13
+        } else if b == 0xC2 && i + 1 < n && text.byte(i + 1) < 0xA0 {
+            size = 2
+        } else if b == 0xE2 && i + 2 < n {
+            let x = text.byte(i + 1)
+            let y = text.byte(i + 2)
+            if (x == 0x80 && y >= 0xA8 && y <= 0xAE) || (x == 0x81 && y >= 0xA6 && y <= 0xA9) { size = 3 }
+        }
+        if size == 0 {
+            i += 1
+            continue
+        }
+        out = "$out${text[from..i]}"
+        if space { out = "$out " }
+        i += size
+        from = i
+    }
+    "$out${text[from..n]}"
+}
+
+// `[-p|--patch]` gives its long option; any other placeholder is `None`.
+priv fn long_option(content: str) -> Option<str> {
+    let inner = content.trim()
+    if !inner.starts_with("[") || !inner.ends_with("]") { return .None }
+    let parts = inner[1..inner.len() - 1].clone().split("|")
+    if parts.len() != 2 { return .None }
+    let a = parts[0].trim()
+    let b = parts[1].trim()
+    if a.starts_with("--") && b.starts_with("-") && !b.starts_with("--") { return .Some(a.clone()) }
+    if b.starts_with("--") && a.starts_with("-") && !a.starts_with("--") { return .Some(b.clone()) }
+    .None
+}
+
+// The offset of the `}}` that closes a placeholder opened before `from`.
+priv fn closing_braces(text: str, from: u64) -> Option<u64> {
+    let depth = 1u64
+    let i = from
+    while i + 1 < text.len() {
+        let a = text.byte(i)
+        if a == '{' && text.byte(i + 1) == '{' {
+            depth += 1
+            i += 2
+        } else if a == '}' && text.byte(i + 1) == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Each `{{placeholder}}` becomes a bare `@`; control characters are removed.
+pub fn insertion(template: str) -> Insertion {
+    let rest = prompt_safe(template)
+    let text = ""
+    let cursor: Option<u64> = .None
+    while rest.contains("{{") {
+        let start = rest.find("{{") ?? 0
+        let .Some(end) = closing_braces(rest, start + 2) else { break }
+        text = "$text${rest[0..start]}"
+        if long_option(rest[start + 2..end].clone()) is .Some(option) {
+            text = "$text$option"
+        } else {
+            if cursor is .None { cursor = .Some(text.len()) }
+            text = "$text@"
+        }
+        rest = rest[end + 2..rest.len()].clone()
+    }
+    Insertion { text: "$text$rest", cursor }
+}

@@ -195,7 +195,7 @@ Extends the current `@@` feature.
 | 4.1 `examples`: load the tldr and cheat data (33,990 lines) with their licenses | Entry counts match smcli |
 | 4.2 Rank examples for one program or all installed programs | The scenarios in `command-completion-index` pass |
 | 4.3 Search the user's own history in the same query | Results show their source: history, tldr or cheat |
-| 4.4 Natural-language search over flags and subcommands | "undo last commit keep changes" offers `git reset --soft` |
+| 4.4 Natural-language search over flags and subcommands | "undo last commit keep changes" offers `git reset --soft`, also when `git` is given, although tldr keeps it on the page `git-reset`. The 50 evaluation questions are measured against all 25,285 macOS entries; the smcli test ranks only 50 entries, and `hmm` scores 50 of 50 there |
 | 4.5 Insert at the prompt with placeholders | The command is inserted in all three shells and is not run |
 
 ### Phase 5: picker

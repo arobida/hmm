@@ -1,0 +1,358 @@
+namespace hmm
+
+const TLDR_FIXTURE: str = "{\"version\":1,\"tldr_commit\":\"abc123\",\"license\":\"CC-BY-4.0\"}\n{\"program\":\"git\",\"platform\":\"common\",\"description\":\"status\",\"template\":\"git status\"}\n{\"program\":\"tar\",\"platform\":\"common\",\"description\":\"extract\",\"template\":\"tar -xf {{file}}\"}\n{\"program\":\"mac\",\"platform\":\"osx\",\"description\":\"mac only\",\"template\":\"mac run\"}\n{\"program\":\"linux\",\"platform\":\"linux\",\"description\":\"linux only\",\"template\":\"linux run\"}\n"
+
+const CHEAT_FIXTURE: str = "{\"version\":1,\"cheat_commit\":\"def456\",\"license\":\"CC0-1.0\"}\n{\"program\":\"tar\",\"platform\":\"common\",\"description\":\"cheat tar\",\"template\":\"tar -cf <file>\"}\n{\"program\":\"ab\",\"platform\":\"common\",\"description\":\"bench\",\"template\":\"ab -n 100 <url>\"}\n"
+
+priv fn put_data(tldr: str, cheat: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/d/tldr")?
+    std.sys.Fs.make_dir_all("/d/cheat")?
+    std.sys.Fs.write("/d/tldr/tldr.jsonl", std.bytes.of_str(tldr))?
+    if !cheat.is_empty() { std.sys.Fs.write("/d/cheat/cheat.jsonl", std.bytes.of_str(cheat))? }
+}
+
+priv fn offered(c: Corpus, program: str) -> Vec<str> {
+    let installed: Set<str> = Set.new()
+    installed.insert(program.clone())
+    let out: Vec<str> = []
+    for row in c.candidates(.Some(program.clone()), installed) {
+        out.push("${c.examples[row].source}:${c.examples[row].template}")
+    }
+    out
+}
+
+test "both sources load for common and one platform, with their commits" {
+    provide { std.sys.MemFs } {
+        put_data(TLDR_FIXTURE, CHEAT_FIXTURE)?
+        let mac = load_examples("/d", "/c", "osx")?
+        assert mac.tldr_commit == "abc123" && mac.cheat_commit == "def456"
+        assert mac.tldr_count == 3 && mac.cheat_count == 2 && mac.cheat_error is .None
+        assert offered(mac, "mac") == ["tldr:mac run"] && offered(mac, "linux").is_empty()
+        assert offered(load_examples("/d", "/c", "linux")?, "linux") == ["tldr:linux run"]
+    }
+}
+
+test "tldr wins over cheat, and cheat answers for the other programs" {
+    provide { std.sys.MemFs } {
+        put_data(TLDR_FIXTURE, CHEAT_FIXTURE)?
+        for _ in 0..2 {
+            // The second turn reads the cache.
+            let c = load_examples("/d", "/c", "osx")?
+            assert offered(c, "tar") == ["tldr:tar -xf {{file}}"]
+            assert offered(c, "ab") == ["cheat:ab -n 100 <url>"]
+            assert c.tldr_count == 3 && c.cheat_count == 2
+        }
+    }
+}
+
+test "the cache is used, follows the data and is rebuilt when damaged" {
+    provide { std.sys.MemFs } {
+        put_data(TLDR_FIXTURE, CHEAT_FIXTURE)?
+        let first = load_examples("/d", "/c", "osx")?
+        let cache = std.sys.Fs.read_text("/c/examples-osx.cache")?
+        assert decode_corpus(cache, "other") is .None
+        std.sys.Fs.write("/c/examples-osx.cache", std.bytes.of_str(cache.replace("git status", "git STATUS")))?
+        assert offered(load_examples("/d", "/c", "osx")?, "git") == ["tldr:git status"]
+        assert std.sys.Fs.read_text("/c/examples-osx.cache")? == cache
+        put_data(TLDR_FIXTURE.replace("git status", "git st"), CHEAT_FIXTURE)?
+        assert offered(load_examples("/d", "/c", "osx")?, "git") == ["tldr:git st"]
+        assert first.examples.len() == 5
+    }
+}
+
+test "missing or damaged tldr data is an error" {
+    provide { std.sys.MemFs } {
+        let _ = load_examples("/d", "/c", "osx") catch { NoExamples { message } => {
+            assert message.contains("tldr.jsonl")
+            for bad in ["", "junk\n", "{\"version\":2,\"tldr_commit\":\"a\"}\n", "{\"version\":1,\"tldr_commit\":\"a\"}\n{\"program\":"] {
+                put_data(bad, "")?
+                let failed = false
+                try { let _ = load_examples("/d", "/c", "osx")? } catch { NoExamples { .. } => { failed = true } }
+                assert failed
+            }
+            return
+        } }
+        assert false
+    }
+}
+
+test "missing or damaged cheat data leaves tldr alone" {
+    provide { std.sys.MemFs } {
+        for cheat in ["", "junk"] {
+            put_data(TLDR_FIXTURE, cheat)?
+            let c = load_examples("/d", "/c", "osx")?
+            assert c.tldr_count == 3 && c.cheat_count == 0 && c.cheat_error.is_some()
+            assert offered(c, "ab").is_empty()
+        }
+    }
+}
+
+test "the bundled data has smcli's entry counts" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        let mac = load_examples("data", tmp.path(), "osx")?
+        assert mac.tldr_count == 22707 && mac.cheat_count == 2578 && mac.cheat_error is .None
+        let linux = load_examples("data", tmp.path(), "linux")?
+        assert linux.tldr_count == 30406 && linux.cheat_count == 2578
+        assert load_examples("data", tmp.path(), "osx")?.examples.len() == mac.examples.len()
+    }
+}
+
+test "installed programs are executables on PATH and history names" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new()?
+        defer { let _ = std.test.TempDir.close(move tmp) ?? () }
+        std.sys.Fs.write("${tmp.path()}/tar", std.bytes.of_str(""))?
+        std.sys.Fs.make_dir_all("${tmp.path()}/git")?
+        let c = load_examples("data", tmp.path(), "osx")?
+        // Not executable, a folder, and a relative folder.
+        assert installed_programs(c, "${tmp.path()}:bin:", []).is_empty()
+        let found = installed_programs(c, "/bin:${tmp.path()}", ["jq", "no-such-program"])
+        assert found.contains("ls") && found.contains("jq") && !found.contains("git")
+        assert !found.contains("no-such-program")
+        // /usr/bin is not on this PATH.
+        assert !found.contains("awk")
+    }
+}
+
+test "the program and its words come from the line, after wrappers" {
+    let c = line_context("sudo env command /usr/bin/git rebase")
+    assert c.leading == "sudo env command " && c.program == .Some("git")
+    assert c.prefix_words == ["git", "rebase"]
+    assert line_context("  ").program is .None
+    assert line_context("sudo ").program is .None && line_context("sudo ").leading == "sudo "
+}
+
+test "placeholders cover options, several and nested braces" {
+    assert insertion("cat {{file}}") == Insertion { text: "cat @", cursor: .Some(4) }
+    assert insertion("mv {{source}} {{destination}}").text == "mv @ @"
+    assert insertion("bun add {{[-g|--global]}} {{package}}") == Insertion { text: "bun add --global @", cursor: .Some(17) }
+    assert insertion("cmd {{[--one|--two|--three]}} {{[a|b|c]}}").text == "cmd @ @"
+    assert insertion("echo {{outer {{inner}} tail}} {{value}}").text == "echo @ @"
+    assert insertion("echo {{unterminated").text == "echo {{unterminated"
+    assert insertion("ssh user@host") == Insertion { text: "ssh user@host" }
+}
+
+test "no control character reaches the prompt" {
+    assert insertion("a\nrm b\r\tc").text == "a rm b  c"
+    assert insertion("a\x1b[31mb\x07\x7f\u{9b}c\u{202e}d é").text == "a[31mbcd é"
+}
+
+priv fn small_corpus(rows: [str]) -> Corpus {
+    let examples: Vec<Example> = []
+    let shadowed: Vec<bool> = []
+    for row in rows {
+        let f = row.split("\t")
+        examples.push(Example { program: f[0].clone(), description: f[1].clone(), template: f[2].clone(), source: "tldr" })
+        shadowed.push(false)
+    }
+    Corpus { examples, shadowed, tldr_commit: "t", cheat_commit: "", tldr_count: rows.len(), cheat_count: 0 }
+}
+
+priv fn order(hits: [Hit]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in hits { out.push(h.row) }
+    out
+}
+
+test "words rank without a model, and ties keep their order" {
+    let c = small_corpus(["git\tShow status\tgit status", "git\tCommit changes\tgit commit {{m}}"])
+    let rows: Vec<u64> = [0, 1]
+    assert order(rank_examples(c, rows, "status", ["git"], [], [], 10)) == [0, 1]
+    assert order(rank_examples(c, rows, "commit", [], [], [], 10)) == [1, 0]
+    assert order(rank_examples(c, rows, "", [], [], [], 1)) == [0]
+}
+
+test "subcommand words are a bonus, not a filter" {
+    let c = small_corpus(["git\tshow status\tgit status", "git\tcontinue\tgit rebase --continue"])
+    let rows: Vec<u64> = [0, 1]
+    let tied = [Hit { row: 0, score: 1.0 }, Hit { row: 1, score: 1.0 }]
+    assert order(rank_examples(c, rows, "q", [], tied, [], 10)) == [0, 1]
+    assert order(rank_examples(c, rows, "q", ["git", "rebase"], tied, tied, 10)) == [1, 0]
+    assert order(rank_examples(c, rows, "status", ["git", "rebase"], [], [], 10)) == [0, 1]
+}
+
+test "ranking keeps to the selected rows and lists all of them" {
+    let c = small_corpus(["a\tone\ta", "b\ttwo\tb", "b\tthree\tb c"])
+    let installed: Set<str> = Set.new()
+    installed.insert("b")
+    let rows = c.candidates(.None, installed)
+    assert rows == [1, 2] && c.candidates(.Some("a"), installed).is_empty()
+    let dense = [Hit { row: 0, score: 1.0 }, Hit { row: 2, score: 0.5 }]
+    assert order(rank_examples(c, rows, "q", [], dense, [], 10)) == [2, 1]
+    assert order(rank_examples(c, rows, "q", [], [], [Hit { row: 2, score: 3.0 }], 10)) == [2, 1]
+}
+
+// The evaluation of smcli's tldr.rs and fixtures/tldr-eval.tsv: program, description, template.
+const EVAL_ENTRIES: [str; 50] = [
+    r#"bun	Install a package globally	bun add --global {{package}}"#,
+    r#"bun	Install all dependencies	bun install"#,
+    r#"bun	Add a development dependency	bun add --dev {{package}}"#,
+    r#"bun	Remove a dependency	bun remove {{package}}"#,
+    r#"bun	Run a package script	bun run {{script}}"#,
+    r#"bun	Run tests	bun test"#,
+    r#"bun	Create a new project from a template	bun create {{template}} {{directory}}"#,
+    r#"bun	Update dependencies	bun update"#,
+    r#"bun	Execute a package binary	bun x {{command}}"#,
+    r#"bun	List installed packages	bun pm ls"#,
+    r#"git	Show working tree status	git status"#,
+    r#"git	Commit staged changes with a message	git commit -m {{message}}"#,
+    r#"git	Amend the most recent commit	git commit --amend"#,
+    r#"git	Continue a rebase after resolving conflicts	git rebase --continue"#,
+    r#"git	Interactively rebase commits	git rebase -i {{commit}}"#,
+    r#"git	Stash uncommitted changes	git stash"#,
+    r#"git	Restore the latest stash	git stash pop"#,
+    r#"git	Show compact commit history	git log --oneline"#,
+    r#"git	Delete a local branch	git branch -d {{branch}}"#,
+    r#"git	Undo the last commit and keep its changes	git reset --soft HEAD~1"#,
+    r#"tar	Extract an archive	tar -xf {{archive}}"#,
+    r#"tar	Extract a gzip archive	tar -xzf {{archive.tar.gz}}"#,
+    r#"tar	Create a gzip archive	tar -czf {{archive.tar.gz}} {{files}}"#,
+    r#"tar	List archive contents	tar -tf {{archive}}"#,
+    r#"tar	Extract an archive to a directory	tar -xf {{archive}} -C {{directory}}"#,
+    r#"tar	Create an archive from files	tar -cf {{archive.tar}} {{files}}"#,
+    r#"tar	Extract a bzip2 archive	tar -xjf {{archive.tar.bz2}}"#,
+    r#"tar	Append a file to an archive	tar -rf {{archive.tar}} {{file}}"#,
+    r#"tar	Exclude a pattern while extracting	tar -xf {{archive}} --exclude={{pattern}}"#,
+    r#"tar	Extract an archive verbosely	tar -xvf {{archive}}"#,
+    r#"docker	List running containers	docker ps"#,
+    r#"docker	List all containers including stopped containers	docker ps -a"#,
+    r#"docker	Start compose services in detached mode	docker compose up -d"#,
+    r#"docker	Stop a running container	docker stop {{container}}"#,
+    r#"docker	Follow container logs	docker logs -f {{container}}"#,
+    r#"docker	Build an image from a Dockerfile	docker build -t {{image}} ."#,
+    r#"docker	Remove an image	docker rmi {{image}}"#,
+    r#"docker	Run a container interactively	docker run -it {{image}}"#,
+    r#"docker	Remove unused Docker data	docker system prune"#,
+    r#"docker	Open a shell in a running container	docker exec -it {{container}} sh"#,
+    r#"find	Find files by name	find {{directory}} -name {{filename}}"#,
+    r#"find	Find files by case-insensitive name	find {{directory}} -iname {{filename}}"#,
+    r#"find	Find regular files	find {{directory}} -type f"#,
+    r#"find	Find directories	find {{directory}} -type d"#,
+    r#"find	Find files modified less than a day ago	find {{directory}} -mtime -1"#,
+    r#"find	Delete matching files	find {{directory}} -name {{filename}} -delete"#,
+    r#"find	Execute a command for matching files	find {{directory}} -name {{filename}} -exec {{command}} {} \;"#,
+    r#"find	Find files larger than 100 megabytes	find {{directory}} -size +100M"#,
+    r#"find	Find empty files	find {{directory}} -empty"#,
+    r#"find	Skip a directory while searching	find {{directory}} -path {{exclude}} -prune -o -print"#,
+]
+
+// program, query, expected template.
+const EVAL_CASES: [str; 50] = [
+    r#"bun	how do I install a package globally	bun add --global {{package}}"#,
+    r#"bun	install all dependencies from package.json	bun install"#,
+    r#"bun	add a package as a development dependency	bun add --dev {{package}}"#,
+    r#"bun	remove a dependency from my project	bun remove {{package}}"#,
+    r#"bun	run a script defined in package.json	bun run {{script}}"#,
+    r#"bun	run the project test suite	bun test"#,
+    r#"bun	create a new application from a template	bun create {{template}} {{directory}}"#,
+    r#"bun	update all dependencies to newer versions	bun update"#,
+    r#"bun	execute a binary provided by a package	bun x {{command}}"#,
+    r#"bun	list the packages installed in this project	bun pm ls"#,
+    r#"git	show the working tree status	git status"#,
+    r#"git	commit staged changes with a message	git commit -m {{message}}"#,
+    r#"git	change the most recent commit	git commit --amend"#,
+    r#"git	continue rebasing after resolving conflicts	git rebase --continue"#,
+    r#"git	interactive rebase of recent commits	git rebase -i {{commit}}"#,
+    r#"git	temporarily save uncommitted work	git stash"#,
+    r#"git	restore the most recently stashed changes	git stash pop"#,
+    r#"git	show a compact commit history	git log --oneline"#,
+    r#"git	delete a local branch	git branch -d {{branch}}"#,
+    r#"git	undo the last commit but keep its changes	git reset --soft HEAD~1"#,
+    r#"tar	extract an archive in the current directory	tar -xf {{archive}}"#,
+    r#"tar	extract a compressed gzip tarball	tar -xzf {{archive.tar.gz}}"#,
+    r#"tar	create a gzip compressed archive	tar -czf {{archive.tar.gz}} {{files}}"#,
+    r#"tar	list the files inside an archive	tar -tf {{archive}}"#,
+    r#"tar	extract an archive into another directory	tar -xf {{archive}} -C {{directory}}"#,
+    r#"tar	create an archive from files	tar -cf {{archive.tar}} {{files}}"#,
+    r#"tar	extract a bzip2 compressed archive	tar -xjf {{archive.tar.bz2}}"#,
+    r#"tar	add a file to an existing archive	tar -rf {{archive.tar}} {{file}}"#,
+    r#"tar	extract while excluding a pattern	tar -xf {{archive}} --exclude={{pattern}}"#,
+    r#"tar	verbosely extract an archive	tar -xvf {{archive}}"#,
+    r#"docker	list containers that are running	docker ps"#,
+    r#"docker	list every container including stopped ones	docker ps -a"#,
+    r#"docker	start compose services in the background	docker compose up -d"#,
+    r#"docker	stop a running container	docker stop {{container}}"#,
+    r#"docker	follow logs from a container	docker logs -f {{container}}"#,
+    r#"docker	build an image from a Dockerfile	docker build -t {{image}} ."#,
+    r#"docker	remove an image from the machine	docker rmi {{image}}"#,
+    r#"docker	run a container interactively	docker run -it {{image}}"#,
+    r#"docker	delete unused containers networks and images	docker system prune"#,
+    r#"docker	open a shell inside a running container	docker exec -it {{container}} sh"#,
+    r#"find	find files by exact name	find {{directory}} -name {{filename}}"#,
+    r#"find	search for names without matching case	find {{directory}} -iname {{filename}}"#,
+    r#"find	find only regular files	find {{directory}} -type f"#,
+    r#"find	list directories below a path	find {{directory}} -type d"#,
+    r#"find	find files modified in the last day	find {{directory}} -mtime -1"#,
+    r#"find	delete files matching a name	find {{directory}} -name {{filename}} -delete"#,
+    r#"find	run a command for every matching file	find {{directory}} -name {{filename}} -exec {{command}} {} \;"#,
+    r#"find	find files larger than 100 megabytes	find {{directory}} -size +100M"#,
+    r#"find	locate empty files	find {{directory}} -empty"#,
+    r#"find	search while skipping a directory	find {{directory}} -path {{exclude}} -prune -o -print"#,
+]
+
+priv fn model_dir(var: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(var) ?? fallback
+}
+
+// Top three and reciprocal rank sum: 0 dense only, 1 sparse only, 2 fused.
+priv fn evaluate(dense_dir: str, sparse_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { NoModel, std.sys.IoError } {
+    let all: Vec<str> = []
+    for e in EVAL_ENTRIES { all.push(e.clone()) }
+    let c = small_corpus(all)
+    let dense = load_dense(dense_dir)?
+    let documents = load_sparse(sparse_dir, false)?
+    let queries = load_sparse(sparse_dir, true)?
+    let dense_cache = open_example_cache(c, "/nonexistent/hmm-eval", "d", false)
+    fill_cache(mut dense_cache, c.texts(), dense)
+    let sparse_cache = open_example_cache(c, "/nonexistent/hmm-eval", "s", true)
+    fill_cache(mut sparse_cache, c.texts(), documents)
+    let top: Vec<u64> = [0, 0, 0]
+    let mrr: Vec<f64> = [0.0, 0.0, 0.0]
+    for case in EVAL_CASES {
+        let f = case.split("\t")
+        let installed: Set<str> = Set.new()
+        let program = f[0].clone()
+        installed.insert(program.clone())
+        let rows = c.candidates(.Some(move program), installed)
+        let near = dense_cache.scan_dense(dense_row(dense, f[1].clone()))
+        let q = sparse_row(queries, f[1].clone())
+        let ids: Vec<u32> = []
+        for id in q.indices { ids.push(id.to_u32()) }
+        let far = sparse_cache.scan_sparse(ids, q.values)
+        for mode in 0u64..3 {
+            let none: [Hit] = []
+            let none2: [Hit] = []
+            let hits = rank_examples(c, rows, f[1], [], if mode == 1 { none } else { near.view_of() }, if mode == 0 { none2 } else { far.view_of() }, rows.len())
+            let place: u64 = 0
+            for i in 0..hits.len() {
+                if c.examples[hits[i].row].template == f[2] { place = i + 1; break }
+            }
+            assert place > 0
+            if place <= 3 { top[mode] += 1 }
+            mrr[mode] += 1.0 / place.to_f64()
+        }
+    }
+    let names = ["dense", "sparse", "fused"]
+    for mode in 0u64..3 {
+        std.sys.Stdio.write_out("tldr ${names[mode]}: top-3 ${top[mode]}/50, MRR ${mrr[mode] / 50.0}\n")?
+    }
+    // smcli's mark, for its dense ranking and for hmm's fused one.
+    assert top[0] >= 40
+    assert top[2] >= 40
+}
+
+// Skips without both models. HMM_TEST_DENSE_MODEL and HMM_TEST_SPARSE_MODEL name their folders.
+test "the tldr evaluation reaches smcli's mark" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        let dense = model_dir("HMM_TEST_DENSE_MODEL", "$home/Dev/Apps/smcli/models/blink-shell")
+        let sparse = model_dir("HMM_TEST_SPARSE_MODEL", sparse_model_dir() ?? "")
+        if std.sys.Fs.exists("$dense/model.safetensors")? && std.sys.Fs.exists("$sparse/model.safetensors")? {
+            evaluate(dense, sparse)?
+        } else {
+            std.sys.Stdio.write_out("tldr evaluation skipped: no models\n")?
+        }
+    }
+}
