@@ -64,8 +64,12 @@ pub fn rank_context(project: ProjectContext, off: Set<str>) -> RankContext needs
 // ---- history evidence ----
 
 priv fn load_board(mut db: bsqlite.Database, r: SuggestRequest, context: RankContext) -> Board needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
-    let sql = "select c.command, c.expanded_command, c.directory, c.started_at, c.exit_code from commands c join sessions s on s.id = c.session where s.user = ? and c.deleted_at is null"
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(r.user)]
+    // A set of the user's sessions is much faster than a join.
+    let sessions: Set<str> = Set.new()
+    let ids = db.query_params("select id from sessions where user = ?", [bsqlite.OwnedVal.text(r.user)])?
+    for i in 0..ids.len() { let _ = sessions.insert(text_at(ids, i, 0)?) }
+    let sql = "select c.command, c.expanded_command, c.directory, c.started_at, c.exit_code, c.session from commands c where c.deleted_at is null"
+    let params: Vec<bsqlite.OwnedVal> = []
     if !r.prefix.is_empty() {
         if context.uses("alias") {
             sql.push(" and (instr(c.command, ?) = 1 or instr(c.expanded_command, ?) = 1)")
@@ -75,14 +79,15 @@ priv fn load_board(mut db: bsqlite.Database, r: SuggestRequest, context: RankCon
         }
         params.push(bsqlite.OwnedVal.text(r.prefix))
     }
-    sql.push(" order by c.started_at, c.id")
+    sql.push(" order by c.id")
     let rows = db.query_params(sql, params)?
     let query = Query { here: trim_slash(r.directory), now: r.now }
     if context.kind().is_some() {
         let seen: Set<str> = Set.new()
         for i in 0..rows.len() {
+            if !sessions.contains(text_at(rows, i, 5)?) { continue }
             let directory = text_at(rows, i, 2)?
-            if directory == query.here || context.in_project(directory) || nested(query.here, directory) || !seen.insert(directory.clone()) {
+            if seen.contains(directory) || !seen.insert(directory.clone()) || directory == query.here || context.in_project(directory) || nested(query.here, directory) {
                 continue
             }
             if directory_kind(directory) is .Some(kind) {
@@ -91,16 +96,11 @@ priv fn load_board(mut db: bsqlite.Database, r: SuggestRequest, context: RankCon
         }
     }
     let board = Board {}
-    for i in 0..rows.len() {
-        let run = Run {
-            command: text_at(rows, i, 0)?,
-            expanded: opt_text_at(rows, i, 1)?,
-            directory: text_at(rows, i, 2)?,
-            started_at: real_at(rows, i, 3)?,
-            exit_code: int_at(rows, i, 4)?,
-        }
-        board.add(run, query, context)
+    for (started_at, i) in oldest_first(rows, 3)? {
+        if !sessions.contains(text_at(rows, i, 5)?) { continue }
+        let _ = board.count(text_at(rows, i, 0)?, opt_text_at(rows, i, 1)?, text_at(rows, i, 2)?, started_at, int_at(rows, i, 4)?, query, context)
     }
+    board.publish()
     board
 }
 

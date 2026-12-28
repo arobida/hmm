@@ -356,14 +356,6 @@ pub fn pick_weights(picks: Vec<Pick>, query: str, now: f64) -> Map<str, f64> {
 // ---- usage: frequency, recency, directory and exit status ----
 
 /// One stored run.
-pub struct Run {
-    pub command: str
-    pub expanded: Option<str> = .None
-    pub directory: str
-    pub started_at: f64
-    pub exit_code: i64
-}
-
 /// Where the query comes from. `kinds` holds the project kind of run directories outside this project.
 pub struct Query {
     pub here: str
@@ -371,6 +363,7 @@ pub struct Query {
     pub kinds: Map<str, str> = Map.new()
 }
 
+@derive(Copy)
 priv struct Tally {
     score: f64 = 0.0
     runs: u64 = 0
@@ -379,15 +372,30 @@ priv struct Tally {
     kind_runs: u64 = 0
     last_run: f64 = 0.0
     last_exit_code: i64 = 0
+    /// Whether exit code 1 is an answer; found on the first failed run.
+    answers: Option<bool> = .None
 }
 
+/// Where a run directory is, seen from the query.
+@derive(Copy)
+struct Place { here: bool, in_project: bool, near: bool, same_kind: bool }
+
+/// One counted run: its command's number, in order of first appearance.
+@derive(Copy)
+struct Counted { slot: u64, place: Place }
+
+/// The slot of hmm's and smcli's own commands.
+priv const OWN: u64 = std.u64.MAX
+
 pub struct Board {
-    priv tallies: Map<str, Tally> = Map.new()
+    /// Each command key's slot: its place in `tallies` and `keys`.
+    priv slots: Map<str, u64> = Map.new()
+    priv tallies: Vec<Tally> = []
+    priv keys: Vec<str> = []
     pub scores: Map<str, f64> = Map.new()
     /// Reasons added by signals, in the order they applied.
     pub reasons: Map<str, Vec<str>> = Map.new()
-    priv own: Map<str, bool> = Map.new()
-    priv answering: Map<str, bool> = Map.new()
+    priv places: Map<str, Place> = Map.new()
 }
 
 /// Programs whose exit code 1 is an answer ("no match", "files differ", "false"), not an error.
@@ -399,55 +407,71 @@ pub fn answers_with_exit_code(command: str) -> bool {
     }
 }
 
-/// Adds one run; runs must come oldest first. smcli and hmm command lines are not counted.
-pub fn Board.add(mut board: Board, run: Run, query: Query, context: RankContext) {
-    let key = command_key(run.command, run.expanded)
-    let primary = run.expanded ?? run.command.clone()
-    let own = if board.own.lookup(key.clone()) is .Some(known) {
+/// Adds one run; runs must come oldest first, and `publish` fills `scores` after the last one.
+/// smcli and hmm command lines are not counted. One board takes one query and context, so each
+/// command and directory is examined once.
+fn Board.count(mut board: Board, command: str, expanded: Option<str>, directory: str, started_at: f64, exit_code: i64, query: Query, context: RankContext) -> Option<Counted> {
+    let found = if expanded.is_none() { board.slots.lookup_str(command) } else { board.slots.lookup(command_key(command, expanded)) }
+    let slot: u64 = 0
+    if found is .Some(known) {
+        slot = known
+    } else {
+        let key = command_key(command, expanded)
+        if is_own_command(expanded ?? command.clone()) {
+            board.slots.insert(move key, OWN)
+            return .None
+        }
+        slot = board.keys.len()
+        board.slots.insert(key.clone(), slot)
+        board.keys.push(move key)
+        board.tallies.push(Tally {})
+    }
+    if slot == OWN { return .None }
+    let place = if board.places.lookup_str(directory) is .Some(known) {
         known
     } else {
-        let found = is_own_command(primary)
-        board.own.insert(key.clone(), found)
-        found
+        let here = directory == query.here
+        let in_project = context.in_project(directory)
+        let near = nested(query.here, directory)
+        let same_kind = !here && !in_project && !near && context.kind().is_some() && query.kinds.lookup(directory.clone()) == context.kind()
+        let new = Place { here, in_project, near, same_kind }
+        board.places.insert(directory.clone(), new)
+        new
     }
-    if own {
-        return
-    }
-    let here = run.directory == query.here
-    let in_project = context.in_project(run.directory)
-    let near = nested(query.here, run.directory)
-    let same_kind = !here && !in_project && !near && context.kind().is_some() && query.kinds.lookup(run.directory.clone()) == context.kind()
-    let weight = decay(query.now - run.started_at)
-    weight = weight * if here { 4.0 } else if in_project { 3.0 } else if near { 2.0 } else if same_kind { 1.5 } else { 1.0 }
+    let weight = decay(query.now - started_at)
+    weight = weight * if place.here { 4.0 } else if place.in_project { 3.0 } else if place.near { 2.0 } else if place.same_kind { 1.5 } else { 1.0 }
     // 130 and 141 mean stopped with Ctrl-C or by a closed pipe, not failed.
-    if run.exit_code != 0 && run.exit_code != 130 && run.exit_code != 141 {
-        let answers = if board.answering.lookup(key.clone()) is .Some(known) {
+    if exit_code != 0 && exit_code != 130 && exit_code != 141 {
+        let answers = if board.tallies[slot].answers is .Some(known) {
             known
         } else {
-            let found = answers_with_exit_code(primary)
-            board.answering.insert(key.clone(), found)
-            found
+            let new = answers_with_exit_code(expanded ?? command.clone())
+            board.tallies[slot].answers = .Some(new)
+            new
         }
-        if !(run.exit_code == 1 && answers) {
+        if !(exit_code == 1 && answers) {
             weight = weight * 0.25
         }
     }
-    let tally = board.tallies.remove(key.clone()) ?? Tally {}
-    tally.score += weight
-    tally.runs += 1
-    if here {
-        tally.runs_here += 1
+    board.tallies[slot].score += weight
+    board.tallies[slot].runs += 1
+    if place.here { board.tallies[slot].runs_here += 1 }
+    if place.in_project { board.tallies[slot].project_runs += 1 }
+    if place.same_kind { board.tallies[slot].kind_runs += 1 }
+    board.tallies[slot].last_run = started_at
+    board.tallies[slot].last_exit_code = exit_code
+    .Some(Counted { slot, place })
+}
+
+fn Board.key(board: Board, slot: u64) -> str {
+    board.keys[slot].clone()
+}
+
+fn Board.publish(mut board: Board) {
+    board.scores.reserve(board.keys.len())
+    for i in 0..board.keys.len() {
+        board.scores.insert(board.keys[i].clone(), board.tallies[i].score)
     }
-    if in_project {
-        tally.project_runs += 1
-    }
-    if same_kind {
-        tally.kind_runs += 1
-    }
-    tally.last_run = run.started_at
-    tally.last_exit_code = run.exit_code
-    board.scores.insert(key.clone(), tally.score)
-    board.tallies.insert(move key, move tally)
 }
 
 // ---- signals ----
@@ -638,10 +662,28 @@ priv struct Order {
 /// The best `limit` commands: score, then most recent, then text. `why` says where each was used, then
 /// what the signals found.
 pub fn Board.ranked(board: Board, limit: u64, context: RankContext) -> Vec<Ranked> {
+    // Only scores that can reach the first `limit` are ordered.
+    let best: Vec<f64> = []
+    if limit > 0 && limit < 1000 && limit < board.scores.len() {
+        for i in 0..board.scores.keys_view().len() {
+            let score = board.scores.lookup_str(board.scores.keys_view()[i]) ?? 0.0
+            if best.len() == limit && score <= best[limit - 1] { continue }
+            let at: u64 = 0
+            let end = best.len()
+            while at < end {
+                let mid = (at + end) / 2
+                if best[mid] >= score { at = mid + 1 } else { end = mid }
+            }
+            best.insert(at, score) catch { NotFound => best.push(score) }
+            best.truncate(limit)
+        }
+    }
+    let least = if best.len() == limit && limit > 0 { best[limit - 1] } else { std.f64.NEG_INFINITY }
     let order: Vec<Order> = []
     for i in 0..board.scores.keys_view().len() {
         let key = board.scores.keys_view()[i].clone()
-        let last = if board.tallies.get_view(key.clone()) is .Some(t) { t.last_run } else { std.f64.NEG_INFINITY }
+        if (board.scores.lookup_str(key) ?? 0.0) < least { continue }
+        let last = if board.slots.lookup_str(key) is .Some(at) && at != OWN { board.tallies[at].last_run } else { std.f64.NEG_INFINITY }
         order.push(Order { score: board.scores.lookup(key.clone()) ?? 0.0, last_run: last, key: move key })
     }
     order.sort_by(|a: Order, b: Order| {
@@ -657,7 +699,8 @@ pub fn Board.ranked(board: Board, limit: u64, context: RankContext) -> Vec<Ranke
     for i in 0..std.num.min(limit, order.len()) {
         let key = order[i].key.clone()
         let item = Ranked { key: key.clone(), score: order[i].score }
-        if board.tallies.get_view(key.clone()) is .Some(t) {
+        if board.slots.lookup_str(key) is .Some(at) && at != OWN {
+            let t = board.tallies[at]
             item.runs = t.runs
             item.runs_here = t.runs_here
             item.last_run = .Some(t.last_run)

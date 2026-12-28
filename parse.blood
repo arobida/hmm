@@ -301,6 +301,8 @@ priv fn is_own_subcommand(word: str) -> bool {
 /// True when a command line runs hmm or smcli (imported history has both), in any segment of a
 /// compound line, through `swift run`, or through a `$VAR` set to its path earlier in the line.
 pub fn is_own_command(command: str) -> bool {
+    // Each way below needs one of these. Splitting every command of a long history is slow.
+    if !command.contains("hmm") && !command.contains("smcli") && !command.contains("$") { return false }
     let own_vars: Vec<str> = []
     let segments = command.replace(";", "\n").replace("&", "\n").replace("|", "\n")
     for segment in segments.split("\n") {

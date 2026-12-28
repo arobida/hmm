@@ -68,6 +68,17 @@ priv struct Doc {
     last_exit_code: i64 = 0
     author: Option<str> = .None
     intent: Option<str> = .None
+    // The rows `read_texts` reads.
+    last_row: u64 = 0
+    intent_row: Option<u64> = .None
+}
+
+/// The texts of a command's last run, and its last intent.
+priv fn read_texts(mut doc: Doc, rows: bsqlite.RowSet) fails { StoreError } {
+    if doc.runs == 0 { return }
+    doc.last_directory = text_at(rows, doc.last_row, 2)?
+    doc.author = opt_text_at(rows, doc.last_row, 5)?
+    if doc.intent_row is .Some(i) { doc.intent = opt_text_at(rows, i, 6)? }
 }
 
 // ---- models ----
@@ -85,8 +96,7 @@ pub struct Engine {
 }
 
 priv fn open_model(dir: str, sparse: bool) -> Loaded needs { std.sys.Fs } fails { NoModel } {
-    let id = model_id(dir)?
-    let encoder = if sparse { load_sparse(dir, true)? } else { load_dense(dir)? }
+    let (encoder, id) = load_identified(dir, sparse)?
     Loaded { encoder: move encoder, id: move id }
 }
 
@@ -151,6 +161,8 @@ pub fn command_text(command: str, intent: Option<str>) -> str {
     if intent is .Some(i) && !i.is_empty() {
         text = "$text\n${i.replace("\n", " ")}"
     }
+    // A character is at least one byte.
+    if text.len() <= 1500 { return text }
     let n: u64 = 0
     let at: u64 = 0
     for c in text.chars() {
@@ -161,56 +173,49 @@ pub fn command_text(command: str, intent: Option<str>) -> str {
     text
 }
 
-priv fn load_docs(mut db: bsqlite.Database, here: str, now: f64, context: RankContext, mut board: Board) -> Vec<Doc> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
-    let rows = db.query("select command, expanded_command, directory, started_at, exit_code, author, intent from commands where deleted_at is null order by started_at, id")?
+/// `(time, row)` by time. `rows` must come in id order: that is almost time order, and sorting
+/// here is faster than in SQL.
+fn oldest_first(rows: bsqlite.RowSet, column: u64) -> Vec<(f64, u64)> fails { StoreError } {
+    let order: Vec<(f64, u64)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { order.push((real_at(rows, i, column)?, i)) }
+    order.sort_by(|a: (f64, u64), b: (f64, u64)| if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { std.Ordering.Less } else { std.Ordering.Greater })
+    order
+}
+
+priv fn load_docs(mut db: bsqlite.Database, here: str, now: f64, context: RankContext, mut board: Board) -> (Vec<Doc>, bsqlite.RowSet) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select command, expanded_command, directory, started_at, exit_code, author, intent from commands where deleted_at is null order by id")?
     let query = Query { here: trim_slash(here), now: now }
     if context.kind().is_some() {
         let seen: Set<str> = Set.new()
         for i in 0..rows.len() {
             let directory = text_at(rows, i, 2)?
-            if directory == query.here || context.in_project(directory) || nested(query.here, directory) || !seen.insert(directory.clone()) { continue }
+            if seen.contains(directory) || !seen.insert(directory.clone()) || directory == query.here || context.in_project(directory) || nested(query.here, directory) { continue }
             if directory_kind(directory) is .Some(kind) { query.kinds.insert(move directory, kind) }
         }
     }
-    let at: Map<str, u64> = Map.new()
-    let own: Set<str> = Set.new()
     let docs: Vec<Doc> = []
-    for i in 0..rows.len() {
-        let command = text_at(rows, i, 0)?
-        let expanded = opt_text_at(rows, i, 1)?
-        let run = Run {
-            command: command.clone(),
-            expanded: expanded.clone(),
-            directory: text_at(rows, i, 2)?,
-            started_at: real_at(rows, i, 3)?,
-            exit_code: int_at(rows, i, 4)?,
+    let order = oldest_first(rows, 3)?
+    for at in order {
+        let (started_at, i) = at
+        let exit_code = int_at(rows, i, 4)?
+        let .Some(counted) = board.count(text_at(rows, i, 0)?, opt_text_at(rows, i, 1)?, text_at(rows, i, 2)?, started_at, exit_code, query, context) else { continue }
+        let d = counted.slot
+        if d == docs.len() {
+            docs.push(Doc { key: board.key(d) })
         }
-        let key = command_key(command, expanded)
-        if own.contains(key.clone()) { continue }
-        if !at.contains(key.clone()) {
-            if is_own_command(expanded ?? command.clone()) {
-                let _ = own.insert(move key)
-                continue
-            }
-            at.insert(key.clone(), docs.len())
-            docs.push(Doc { key: key.clone() })
-        }
-        board.add(run, query, context)
-        let d = at.lookup(key) ?? 0
+        docs[d].last_row = i
         docs[d].runs += 1
-        if run.directory == query.here { docs[d].runs_here += 1 }
-        if context.in_project(run.directory) { docs[d].runs_project += 1 }
-        // Only directories of other projects have a kind here.
-        if context.kind().is_some() && query.kinds.lookup(run.directory.clone()) == context.kind() { docs[d].runs_kind += 1 }
-        if run.exit_code == 0 { docs[d].successes += 1 }
-        docs[d].frecency += std.f64.exp(-0.693147 * std.f64.max(now - run.started_at, 0.0) / 1209600.0)
-        docs[d].last_run = run.started_at
-        docs[d].last_directory = run.directory.clone()
-        docs[d].last_exit_code = run.exit_code
-        docs[d].author = opt_text_at(rows, i, 5)?
-        if opt_text_at(rows, i, 6)? is .Some(intent) { docs[d].intent = .Some(intent) }
+        if counted.place.here { docs[d].runs_here += 1 }
+        if counted.place.in_project { docs[d].runs_project += 1 }
+        if counted.place.same_kind { docs[d].runs_kind += 1 }
+        if exit_code == 0 { docs[d].successes += 1 }
+        docs[d].frecency += std.f64.exp(-0.693147 * std.f64.max(now - started_at, 0.0) / 1209600.0)
+        docs[d].last_run = started_at
+        docs[d].last_exit_code = exit_code
+        if rows.cell(i, 6) is .Some(intent) && !intent.is_null() { docs[d].intent_row = .Some(i) }
     }
-    docs
+    board.publish()
+    (move docs, move rows)
 }
 
 priv fn passes(doc: Doc, f: SearchFilter) -> bool {
@@ -465,11 +470,61 @@ pub fn search(mut db: bsqlite.Database, r: SearchRequest, engine: Engine) -> Vec
     search_with(mut db, r, engine, .Fused)?
 }
 
+/// Where `Engine.load` finds its cache and models.
+pub struct Models {
+    pub cache: str
+    pub dense_dir: str
+    pub sparse_dir: Option<str> = .None
+}
+
+/// Everything a search reads before it needs a model.
+priv struct Prepared {
+    project: ProjectContext
+    context: RankContext
+    board: Board
+    before: Map<str, f64>
+    docs: Vec<Doc>
+    rows: bsqlite.RowSet
+    listing: bool
+    history_len: u64
+    query: str
+    picks: Map<str, f64>
+    scripted: Set<str>
+    hinted: Set<str>
+    literal: bool
+    allowed: Vec<bool>
+    searched: u64
+}
+
+/// `search` that loads the models while it reads the history. Also gives the engine's notice.
+pub fn search_loading(mut db: bsqlite.Database, r: SearchRequest, models: Models) -> (Vec<SearchHit>, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error, StoreError } {
+    scope {
+        let loading = fork { Engine.load(models.cache, models.dense_dir, models.sparse_dir) }
+        // The task must be joined on every path, so a failed read is done again to get its error.
+        let early: Option<Prepared> = try prepare(mut db, r)
+        let engine = std.tasks.Task.join_ok(move loading)
+        let p = match move early {
+            .Some(found) => move found,
+            .None => prepare(mut db, r)?,
+        }
+        let notice = engine.notice.clone()
+        (rank_hits(move p, r, engine, .Fused)?, move notice)
+    }
+}
+
 priv fn search_with(mut db: bsqlite.Database, r: SearchRequest, engine: Engine, mode: Retrieval) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let p = prepare(mut db, r)?
+    rank_hits(move p, r, engine, mode)?
+}
+
+priv fn prepare(mut db: bsqlite.Database, r: SearchRequest) -> Prepared needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
     let project = discover_context(r.directory)
     let context = rank_context(project, r.off)
     let board = Board {}
-    let docs = load_docs(mut db, r.directory, r.now, context, mut board)?
+    let (docs, rows) = load_docs(mut db, r.directory, r.now, context, mut board)?
+    // A plain listing reads the texts of the commands it shows; all else needs every command's.
+    let listing = std.text.split_whitespace(r.query).is_empty() && r.filter.author.is_none() && r.filter.directory.is_none()
+    if !listing { for d in 0..docs.len() { read_texts(mut docs[d], rows)? } }
     let history_len = docs.len()
 
     // Signals. Scripts that never ran enter the board, and are searched as well.
@@ -497,20 +552,27 @@ priv fn search_with(mut db: bsqlite.Database, r: SearchRequest, engine: Engine, 
         if c.hint && context.uses("hint") { let _ = hinted.insert(c.command.clone()) }
         if !c.hint && context.uses("script") { let _ = scripted.insert(c.command.clone()) }
     }
+    // An empty query only lists, so it needs none of the texts.
+    let searched = if query.is_empty() { 0 } else { docs.len() }
     let keys: Vec<str> = Vec.with_capacity(history_len)
-    for i in 0..history_len { keys.push(docs[i].key.clone()) }
+    for i in 0..std.num.min(history_len, searched) { keys.push(docs[i].key.clone()) }
     let literal = !query.is_empty() && is_literal(query, keys.view_of())
 
     let allowed: Vec<bool> = Vec.with_capacity(docs.len())
     for d in docs { allowed.push(passes(d, r.filter)) }
 
+    Prepared { project: move project, context: move context, board: move board, before: move before, docs: move docs, rows: move rows, listing, history_len, query: move query, picks: move picks, scripted: move scripted, hinted: move hinted, literal, allowed: move allowed, searched }
+}
+
+priv fn rank_hits(move p: Prepared, r: SearchRequest, engine: Engine, mode: Retrieval) -> Vec<SearchHit> needs { std.sys.Fs } fails { StoreError } {
+    let Prepared { project, context, board, before, docs, rows, listing, history_len, query, picks, scripted, hinted, literal, allowed, searched } = move p
     // Retrieval over the unique texts. The cache holds the history; scripts that never ran are not saved.
     let texts: Vec<str> = []
     let extra: Vec<str> = []
     let text_of: Map<str, u64> = Map.new()
     let docs_of: Vec<Vec<u64>> = []
     let extra_docs: Vec<u64> = []
-    for i in 0..docs.len() {
+    for i in 0..searched {
         let text = command_text(primary_of(docs[i].key), docs[i].intent)
         if i >= history_len {
             extra.push(move text)
@@ -642,6 +704,7 @@ priv fn search_with(mut db: bsqlite.Database, r: SearchRequest, engine: Engine, 
     for n in 0..std.num.min(r.limit, ranked.len()) {
         let s = ranked[n]
         let i = s.doc
+        if listing { read_texts(mut docs[i], rows)? }
         let parts = command_parts(docs[i].key)
         let primary = primary_of(docs[i].key)
         let why: Vec<str> = []
@@ -739,7 +802,8 @@ pub fn parse_time(value: str, now: f64) -> Option<f64> {
 /// The embedding texts of the whole history, without hmm's and smcli's own commands.
 priv fn history_texts(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
     let board = Board {}
-    let docs = load_docs(mut db, "/", 0.0, RankContext {}, mut board)?
+    let (docs, rows) = load_docs(mut db, "/", 0.0, RankContext {}, mut board)?
+    for d in 0..docs.len() { read_texts(mut docs[d], rows)? }
     let seen: Set<str> = Set.new()
     let texts: Vec<str> = []
     for d in docs {

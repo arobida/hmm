@@ -42,19 +42,33 @@ priv fn sparse_config(config: [u8], query: bool) -> std.bytes.Bytes fails { std.
 
 priv fn load_model(dir: str, sparse: bool, query: bool) -> m2v_bd.Encoder needs { std.sys.Fs } fails { NoModel } {
     let config = model_bytes(dir, "config.json")?
+    let tokenizer = model_bytes(dir, "tokenizer.json")?
+    let weights = model_bytes(dir, "model.safetensors")?
+    encoder_from(dir, move weights, tokenizer, move config, sparse, query)?
+}
+
+priv fn encoder_from(dir: str, move weights: Vec<u8>, tokenizer: Vec<u8>, move config: Vec<u8>, sparse: bool, query: bool) -> m2v_bd.Encoder fails { NoModel } {
     if sparse {
         let changed = sparse_config(config, query) catch {
             std.json.Bad { .. } => fail NoModel { message: "$dir: invalid config.json" },
         }
         config = std.bytes.Bytes.into_vec(move changed)
     }
-    let tokenizer = model_bytes(dir, "tokenizer.json")?
-    let weights = model_bytes(dir, "model.safetensors")?
     let encoder = m2v_bd.Encoder.from_bytes(tokenizer, move weights, config, query) catch {
         m2v_bd.ModelError { message } => fail NoModel { message: "$dir: $message" },
     }
     if (encoder is .Dense(_)) == sparse { fail NoModel { message: "$dir: wrong model type" } }
     move encoder
+}
+
+/// `model_id` and the query encoder of `dir`, from one read of its files.
+pub fn load_identified(dir: str, sparse: bool) -> (m2v_bd.Encoder, str) needs { std.sys.Fs } fails { NoModel } {
+    let weights = model_bytes(dir, "model.safetensors")?
+    let tokenizer = model_bytes(dir, "tokenizer.json")?
+    let config = model_bytes(dir, "config.json")?
+    let id = std.hash.xxh64(config.view_of(), std.hash.xxh64(tokenizer.view_of(), std.hash.xxh64(weights.view_of(), 0)))
+    let encoder = encoder_from(dir, move weights, tokenizer, move config, sparse, sparse)?
+    (move encoder, "$id")
 }
 
 /// Loads the dense model in `dir`.
