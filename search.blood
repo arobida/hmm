@@ -1,0 +1,802 @@
+// `hmm search`: exact filters, then the themble retrieval (dense and sparse scans fused by rank)
+// with an exact text leg, then the shell signals of `rank.blood`.
+namespace hmm
+
+/// Exact filters, applied before ranking.
+pub struct SearchFilter {
+    pub program: Option<str> = .None
+    pub subcommand: Option<str> = .None
+    pub since: Option<f64> = .None
+    pub before: Option<f64> = .None
+    pub min_runs: Option<u64> = .None
+    pub author: Option<str> = .None
+    pub directory: Option<str> = .None
+    pub flag: Option<str> = .None
+}
+
+pub struct SearchRequest {
+    pub query: str
+    pub filter: SearchFilter = SearchFilter {}
+    pub limit: u64 = 10
+    pub directory: str
+    pub now: f64
+    pub user: str
+    pub session: Option<str> = .None
+    pub path: Option<str> = .None
+    pub off: Set<str> = Set.new()
+}
+
+/// The field names are smcli's.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchHit {
+    pub command: str
+    @std.Json(omit_empty)
+    pub expanded_command: Option<str> = .None
+    pub runs: u64
+    @std.Json(omit_empty)
+    pub last_run: Option<str> = .None
+    @std.Json(omit_empty)
+    pub last_directory: Option<str> = .None
+    @std.Json(omit_empty)
+    pub last_exit_code: Option<i64> = .None
+    pub source: str
+    @std.Json(omit_empty)
+    pub author: Option<str> = .None
+    @std.Json(omit_empty)
+    pub intent: Option<str> = .None
+    pub flags: Vec<str>
+    pub frecency: f64
+    pub successes: u64
+    pub runs_here: u64
+    pub runs_project: u64
+    @std.Json(omit_empty)
+    pub why: Option<Vec<str>> = .None
+}
+
+/// One unique command of the history, or a project script that never ran.
+priv struct Doc {
+    key: str
+    runs: u64 = 0
+    runs_here: u64 = 0
+    runs_project: u64 = 0
+    runs_kind: u64 = 0
+    successes: u64 = 0
+    frecency: f64 = 0.0
+    last_run: f64 = 0.0
+    last_directory: str = ""
+    last_exit_code: i64 = 0
+    author: Option<str> = .None
+    intent: Option<str> = .None
+}
+
+// ---- models ----
+
+priv struct Loaded { encoder: m2v_bd.Encoder, id: str }
+
+/// The models and the cache folder. Load it once for many searches.
+pub struct Engine {
+    priv cache: str
+    priv dense: Vec<Loaded> = []
+    priv sparse: Vec<Loaded> = []
+    priv sparse_dir: str = ""
+    /// Why search does without a model.
+    pub notice: Option<str> = .None
+}
+
+priv fn open_model(dir: str, sparse: bool) -> Loaded needs { std.sys.Fs } fails { NoModel } {
+    let id = model_id(dir)?
+    let encoder = if sparse { load_sparse(dir, true)? } else { load_dense(dir)? }
+    Loaded { encoder: move encoder, id: move id }
+}
+
+/// `sparse_dir` is used only when the model is already on disk. Nothing is downloaded.
+pub fn Engine.load(cache: str, dense_dir: str, sparse_dir: Option<str>) -> Engine needs { std.sys.Fs } {
+    let engine = Engine { cache: cache.clone() }
+    try { engine.dense.push(open_model(dense_dir, false)?) } catch {
+        NoModel { message } => engine.notice = .Some("keyword matches only: $message"),
+    }
+    if engine.dense.is_empty() { return engine }
+    if sparse_dir is .Some(dir) && (std.sys.Fs.exists(std.path.join(dir, "model.safetensors")) catch { std.sys.IoError {} => false }) {
+        engine.sparse_dir = dir.clone()
+        try { engine.sparse.push(open_model(dir, true)?) } catch {
+            NoModel { message } => engine.notice = .Some("searching without the sparse model: $message"),
+        }
+    }
+    engine
+}
+
+pub fn Engine.keywords_only(cache: str) -> Engine {
+    Engine { cache: cache.clone() }
+}
+
+/// The best rows of each model for `query`, as `(dense, sparse)`. With `keep`, new rows are saved
+/// and rows of other texts are dropped, so `texts` must then be the whole history.
+priv fn Engine.scan(engine: Engine, texts: [str], query: str, keep: bool) -> (Vec<Hit>, Vec<Hit>) needs { std.sys.Fs } {
+    let dense: Vec<Hit> = []
+    let sparse: Vec<Hit> = []
+    if texts.is_empty() { return (dense, sparse) }
+    for i in 0..engine.dense.len() {
+        let cache = Cache.open(engine.cache, if keep { engine.dense[i].id } else { "unsaved" }, false, texts)
+        fill_cache(mut cache, texts, engine.dense[i].encoder)
+        if keep { let _ = save_cache(cache) }
+        dense = cache.scan_dense(dense_row(engine.dense[i].encoder, query))
+    }
+    for i in 0..engine.sparse.len() {
+        let cache = Cache.open(engine.cache, if keep { engine.sparse[i].id } else { "unsaved" }, true, texts)
+        if !cache.missing().is_empty() {
+            let documents = load_sparse(engine.sparse_dir, false) catch { NoModel { .. } => return (move dense, move sparse) }
+            fill_cache(mut cache, texts, documents)
+        }
+        if keep { let _ = save_cache(cache) }
+        let row = sparse_row(engine.sparse[i].encoder, query)
+        let ids: Vec<u32> = Vec.with_capacity(row.indices.len())
+        for id in row.indices { ids.push(id.to_u32()) }
+        sparse = cache.scan_sparse(ids, row.values)
+    }
+    (move dense, move sparse)
+}
+
+// A cache that cannot be written only costs time on the next search.
+priv fn save_cache(c: Cache) -> bool needs { std.sys.Fs } {
+    c.save() catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// ---- corpus ----
+
+/// The text a model sees: the executed command and the intent, at most 1,500 characters.
+pub fn command_text(command: str, intent: Option<str>) -> str {
+    let text = command.clone()
+    if intent is .Some(i) && !i.is_empty() {
+        text = "$text\n${i.replace("\n", " ")}"
+    }
+    let n: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        if n == 1500 { return text[0..at].clone() }
+        at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        n += 1
+    }
+    text
+}
+
+priv fn load_docs(mut db: bsqlite.Database, here: str, now: f64, context: RankContext, mut board: Board) -> Vec<Doc> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select command, expanded_command, directory, started_at, exit_code, author, intent from commands where deleted_at is null order by started_at, id")?
+    let query = Query { here: trim_slash(here), now: now }
+    if context.kind().is_some() {
+        let seen: Set<str> = Set.new()
+        for i in 0..rows.len() {
+            let directory = text_at(rows, i, 2)?
+            if directory == query.here || context.in_project(directory) || nested(query.here, directory) || !seen.insert(directory.clone()) { continue }
+            if directory_kind(directory) is .Some(kind) { query.kinds.insert(move directory, kind) }
+        }
+    }
+    let at: Map<str, u64> = Map.new()
+    let own: Set<str> = Set.new()
+    let docs: Vec<Doc> = []
+    for i in 0..rows.len() {
+        let command = text_at(rows, i, 0)?
+        let expanded = opt_text_at(rows, i, 1)?
+        let run = Run {
+            command: command.clone(),
+            expanded: expanded.clone(),
+            directory: text_at(rows, i, 2)?,
+            started_at: real_at(rows, i, 3)?,
+            exit_code: int_at(rows, i, 4)?,
+        }
+        let key = command_key(command, expanded)
+        if own.contains(key.clone()) { continue }
+        if !at.contains(key.clone()) {
+            if is_own_command(expanded ?? command.clone()) {
+                let _ = own.insert(move key)
+                continue
+            }
+            at.insert(key.clone(), docs.len())
+            docs.push(Doc { key: key.clone() })
+        }
+        board.add(run, query, context)
+        let d = at.lookup(key) ?? 0
+        docs[d].runs += 1
+        if run.directory == query.here { docs[d].runs_here += 1 }
+        if context.in_project(run.directory) { docs[d].runs_project += 1 }
+        // Only directories of other projects have a kind here.
+        if context.kind().is_some() && query.kinds.lookup(run.directory.clone()) == context.kind() { docs[d].runs_kind += 1 }
+        if run.exit_code == 0 { docs[d].successes += 1 }
+        docs[d].frecency += std.f64.exp(-0.693147 * std.f64.max(now - run.started_at, 0.0) / 1209600.0)
+        docs[d].last_run = run.started_at
+        docs[d].last_directory = run.directory.clone()
+        docs[d].last_exit_code = run.exit_code
+        docs[d].author = opt_text_at(rows, i, 5)?
+        if opt_text_at(rows, i, 6)? is .Some(intent) { docs[d].intent = .Some(intent) }
+    }
+    docs
+}
+
+priv fn passes(doc: Doc, f: SearchFilter) -> bool {
+    if f.min_runs is .Some(n) && doc.runs < n { return false }
+    if f.author is .Some(a) && doc.author != .Some(a.clone()) { return false }
+    if f.since is .Some(t) && (doc.runs == 0 || doc.last_run < t) { return false }
+    if f.before is .Some(t) && (doc.runs == 0 || doc.last_run >= t) { return false }
+    if f.directory is .Some(d) {
+        let base = trim_slash(d)
+        let under = if base == "/" { "/" } else { "$base/" }
+        if doc.last_directory != base && !doc.last_directory.starts_with(under) { return false }
+    }
+    if f.program.is_none() && f.subcommand.is_none() && f.flag.is_none() { return true }
+    let text = primary_of(doc.key)
+    if f.program is .Some(p) && program_of(text) != .Some(p.clone()) { return false }
+    if f.subcommand is .Some(s) {
+        let .Some(parsed) = parse_command(text) else { return false }
+        if parsed.subcommand != .Some(s.clone()) { return false }
+    }
+    if f.flag is .Some(flag) && !command_flags(text).contains(flag) { return false }
+    true
+}
+
+// ---- words ----
+
+priv fn is_stopword(word: str) -> bool {
+    match word {
+        "a" | "an" | "the" | "to" | "of" | "in" | "on" | "for" | "and" | "or" | "with" | "my" | "me" | "i" | "it" | "is" | "are" | "this" | "that" | "how" | "do" | "did" | "what" | "which" | "all" | "from" | "be" | "can" => true,
+        _ => false,
+    }
+}
+
+/// Lowercase words: split at punctuation and at camelCase boundaries.
+pub fn search_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0..=n {
+        let split = i == n || (text.byte(i) < 128 && !std.text.is_ascii_alnum(text.byte(i)))
+        let hump = !split && i > start && std.text.is_ascii_upper(text.byte(i)) && (std.text.is_ascii_lower(text.byte(i - 1)) || (i + 1 < n && std.text.is_ascii_upper(text.byte(i - 1)) && std.text.is_ascii_lower(text.byte(i + 1))))
+        if split || hump {
+            if i > start { out.push(std.text.ascii_lower_str(text[start..i].clone())) }
+            start = if split { i + 1 } else { i }
+        }
+    }
+    out
+}
+
+priv fn query_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in search_words(query) {
+        if !is_stopword(w) && !out.contains(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn has_word(words: Vec<str>, term: str) -> bool {
+    for w in words {
+        if w == term || (term.len() >= 4 && w.starts_with(term)) { return true }
+    }
+    false
+}
+
+/// The share of the query terms in `text`, and how many there are.
+priv fn coverage(text: str, terms: Vec<str>) -> (f64, u64) {
+    let lower = std.text.ascii_lower_str(text)
+    // Cheap test first: splitting every command of a long history is slow.
+    let possible = false
+    for t in terms { possible = possible || lower.contains(t) }
+    if !possible { return (0.0, 0) }
+    let words = search_words(text)
+    let n: u64 = 0
+    for t in terms { if has_word(words, t) { n += 1 } }
+    (n.to_f64() / terms.len().to_f64(), n)
+}
+
+/// 2 when `text` holds the query as whole words, 1 when it only holds it as text, else 0.
+/// `query` is lowercase.
+priv fn exact_match(text: str, query: str) -> u64 {
+    let lower = std.text.ascii_lower_str(text)
+    if !lower.contains(query) { return 0 }
+    let spaced = " ${std.text.join(std.text.split_whitespace(lower), " ")} "
+    if spaced.contains(" $query ") { 2 } else { 1 }
+}
+
+// ---- project descriptions ----
+
+/// Adds the comment above each Makefile or justfile target, and each package.json script's body.
+priv fn describe(directory: str, file: str, name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(directory, file)) catch { std.sys.IoError {} | std.Malformed {} => return "" }
+    if file == "package.json" {
+        let at = text.find("\"$name\"") catch { NotFound => return "" }
+        let rest = text[at + name.len() + 2..text.len()].clone().split("\"")
+        return if rest.len() > 1 { rest[1].clone() } else { "" }
+    }
+    let comment = ""
+    for line in text.lines() {
+        if line.starts_with("#") {
+            comment = "$comment $line"
+        } else if line.starts_with("$name:") || line.starts_with("$name ") {
+            return comment
+        } else {
+            comment = ""
+        }
+    }
+    ""
+}
+
+/// Each project script's command with the words of its description.
+priv fn descriptions(project: ProjectContext, context: RankContext) -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<str>> = Map.new()
+    if project.projects.is_empty() || !context.uses("script") { return out }
+    let root = project.projects[0].root.clone()
+    for c in context.candidates {
+        if c.hint { continue }
+        let parts = c.command.split(" ")
+        if parts.len() < 2 { continue }
+        let name = parts[parts.len() - 1].clone()
+        for scripts in project.projects[0].scripts {
+            if !scripts.names.contains(name) { continue }
+            let text = describe(root, scripts.file, name)
+            if !text.is_empty() {
+                out.insert(c.command.clone(), search_words(text))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// smcli's project config match: a rare query term in a script's description counts most.
+priv fn config_scores(found: Map<str, Vec<str>>, terms: Vec<str>) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    if terms.is_empty() || found.len() == 0 { return out }
+    for term in terms {
+        let matched: Vec<str> = []
+        for command in found.keys_view() {
+            if found.get_view(command.clone()) is .Some(words) && has_word(words.clone(), term) { matched.push(command.clone()) }
+        }
+        let rarity = 1.0 - matched.len().to_f64() / found.len().to_f64()
+        if rarity <= 0.0 { continue }
+        for command in matched {
+            let sum = out.lookup(command.clone()) ?? 0.0
+            out.insert(command.clone(), sum + rarity / terms.len().to_f64())
+        }
+    }
+    out
+}
+
+/// smcli's `is_literal_query`: flags, paths, revisions and commands from the history carry exact
+/// constraints; plain words describe an intent. `keys` are the history's commands.
+priv fn is_literal(query: str, keys: [str]) -> bool {
+    let words = std.text.split_whitespace(query)
+    if words.is_empty() { return false }
+    for word in words {
+        if word.starts_with("-") || word.starts_with("~") || (word.starts_with("$") && word.len() > 1) || word == "HEAD" { return true }
+        for mark in ["/", "=", "~", "^", "@", "|", "*", "{", "}"] { if word.contains(mark) { return true } }
+        if word.len() > 2 && word[1..word.len() - 1].contains(":") { return true }
+        if word.contains(".") && !word.ends_with(".") { return true }
+    }
+    if words.len() == 1 && words[0].contains("-") { return true }
+    // Many programs are also verbs (find, make, open), so the next word must be one seen after it.
+    if words.len() > 4 { return false }
+    let prefix = if words.len() == 1 { words[0].clone() } else { "${words[0]} ${words[1]}" }
+    let longer = "$prefix "
+    for key in keys {
+        if key.starts_with(longer) || command_parts(key).command == prefix { return true }
+    }
+    false
+}
+
+/// True when `a` becomes `b` with one insertion, removal, replacement or swap of neighbours.
+priv fn one_edit(a: str, b: str) -> bool {
+    let n = a.len()
+    let m = b.len()
+    if a == b || n > m + 1 || m > n + 1 { return false }
+    let i: u64 = 0
+    while i < n && i < m && a.byte(i) == b.byte(i) { i += 1 }
+    let x: u64 = 0
+    while x < n - i && x < m - i && a.byte(n - 1 - x) == b.byte(m - 1 - x) { x += 1 }
+    let left = n - i - x
+    let right = m - i - x
+    (left <= 1 && right <= 1) || (left == 2 && right == 2 && a.byte(i) == b.byte(i + 1) && a.byte(i + 1) == b.byte(i))
+}
+
+/// The query with each unknown word replaced by the only closest word of the history, as smcli does.
+priv fn correct_typos(query: str, texts: [str]) -> str {
+    let words = std.text.split_whitespace(query)
+    let changed = false
+    for at in 0..words.len() {
+        let word = words[at].clone()
+        let plain = word.len() >= 4
+        for i in 0..word.len() { plain = plain && std.text.is_ascii_lower(word.byte(i)) }
+        if !plain { continue }
+        let known = false
+        for text in texts { known = known || text.contains(word) }
+        if known { continue }
+        let counts: Map<str, u64> = Map.new()
+        for text in texts {
+            for near in search_words(text) {
+                if one_edit(word, near) { counts.insert(near.clone(), (counts.lookup(near.clone()) ?? 0) + 1) }
+            }
+        }
+        let best = ""
+        let most: u64 = 0
+        let tied = false
+        for near in counts.keys_view() {
+            let n = counts.lookup(near.clone()) ?? 0
+            if n > most {
+                best = near.clone()
+                most = n
+                tied = false
+            } else if n == most {
+                tied = true
+            }
+        }
+        if most > 0 && !tied {
+            words[at] = move best
+            changed = true
+        }
+    }
+    if changed { std.text.join(words, " ") } else { query.clone() }
+}
+
+// ---- ranking ----
+
+// Intent weights, tuned on the "tuning" and "reproduction" cohorts of the benchmark only. They are
+// small because reciprocal ranks of neighbours differ by only a few percent.
+priv const COVERAGE_WEIGHT: f64 = 0.4
+priv const CONFIG_WEIGHT: f64 = 0.48
+priv const HERE_WEIGHT: f64 = 0.03
+priv const PROJECT_WEIGHT: f64 = 0.01
+priv const USAGE_WEIGHT: f64 = 0.005
+priv const TASK_WEIGHT: f64 = 0.03
+/// Rows that retrieval keeps before the reranking.
+priv const POOL: u64 = 100
+
+@derive(Copy)
+priv struct Scored { doc: u64, score: f64, last_run: f64, exact: u64, semantic: bool }
+
+priv fn scored_order(a: Scored, b: Scored) -> std.Ordering {
+    if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+    if a.last_run != b.last_run { return if a.last_run > b.last_run { .Less } else { .Greater } }
+    if a.doc < b.doc { .Less } else if a.doc > b.doc { .Greater } else { .Equal }
+}
+
+/// Which scans a search uses, to measure each one.
+@derive(Copy, std.Eq)
+pub enum Retrieval { Fused, DenseOnly, SparseOnly }
+
+pub fn search(mut db: bsqlite.Database, r: SearchRequest, engine: Engine) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    search_with(mut db, r, engine, .Fused)?
+}
+
+priv fn search_with(mut db: bsqlite.Database, r: SearchRequest, engine: Engine, mode: Retrieval) -> Vec<SearchHit> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let project = discover_context(r.directory)
+    let context = rank_context(project, r.off)
+    let board = Board {}
+    let docs = load_docs(mut db, r.directory, r.now, context, mut board)?
+    let history_len = docs.len()
+
+    // Signals. Scripts that never ran enter the board, and are searched as well.
+    let before: Map<str, f64> = board.scores.clone()
+    let history = History {}
+    if context.uses("transition") {
+        if r.session is .Some(session) { load_transitions(mut db, r.user, session, mut history)? }
+    }
+    board.apply_signals("", Query { here: trim_slash(r.directory), now: r.now }, context, history)
+    if context.uses("script") {
+        let known: Set<str> = Set.new()
+        for d in docs { let _ = known.insert(primary_of(d.key)) }
+        for c in context.candidates {
+            if known.insert(c.command.clone()) { docs.push(Doc { key: c.command.clone() }) }
+        }
+    }
+    let query = std.text.join(std.text.split_whitespace(r.query), " ")
+    let picks: Map<str, f64> = Map.new()
+    if context.uses("selection") && !query.is_empty() {
+        picks = pick_weights(load_picks(mut db)?, query, r.now)
+    }
+    let scripted: Set<str> = Set.new()
+    let hinted: Set<str> = Set.new()
+    for c in context.candidates {
+        if c.hint && context.uses("hint") { let _ = hinted.insert(c.command.clone()) }
+        if !c.hint && context.uses("script") { let _ = scripted.insert(c.command.clone()) }
+    }
+    let keys: Vec<str> = Vec.with_capacity(history_len)
+    for i in 0..history_len { keys.push(docs[i].key.clone()) }
+    let literal = !query.is_empty() && is_literal(query, keys.view_of())
+
+    let allowed: Vec<bool> = Vec.with_capacity(docs.len())
+    for d in docs { allowed.push(passes(d, r.filter)) }
+
+    // Retrieval over the unique texts. The cache holds the history; scripts that never ran are not saved.
+    let texts: Vec<str> = []
+    let extra: Vec<str> = []
+    let text_of: Map<str, u64> = Map.new()
+    let docs_of: Vec<Vec<u64>> = []
+    let extra_docs: Vec<u64> = []
+    for i in 0..docs.len() {
+        let text = command_text(primary_of(docs[i].key), docs[i].intent)
+        if i >= history_len {
+            extra.push(move text)
+            extra_docs.push(i)
+        } else if text_of.lookup(text.clone()) is .Some(t) {
+            docs_of[t].push(i)
+        } else {
+            text_of.insert(text.clone(), texts.len())
+            texts.push(move text)
+            docs_of.push([i])
+        }
+    }
+
+    let meant = if literal { query.clone() } else { correct_typos(std.text.ascii_lower_str(query), texts.view_of()) }
+    let relevance: Map<u64, f64> = Map.new()
+    if !query.is_empty() {
+        let (dense, sparse) = engine.scan(texts.view_of(), meant, true)
+        let (more_dense, more_sparse) = engine.scan(extra.view_of(), meant, false)
+        for h in more_dense { dense.push(Hit { row: texts.len() + h.row, score: h.score }) }
+        for h in more_sparse { sparse.push(Hit { row: texts.len() + h.row, score: h.score }) }
+        for t in extra_docs { docs_of.push([t]) }
+        let open: Vec<bool> = Vec.with_capacity(docs_of.len())
+        for group in docs_of {
+            let any = false
+            for d in group { any = any || allowed[d] }
+            open.push(any)
+        }
+        let dense_open: Vec<Hit> = []
+        let sparse_open: Vec<Hit> = []
+        for h in dense { if open[h.row] { dense_open.push(h) } }
+        for h in sparse { if open[h.row] { sparse_open.push(h) } }
+        let programs: Set<str> = Set.new()
+        for i in 0..history_len { let _ = programs.insert(primary_of(docs[i].key).split(" ")[0].clone()) }
+        let alpha = query_alpha(query, programs)
+        // One list alone is ranked by the same reciprocal ranks as two.
+        match mode {
+            .DenseOnly => { sparse_open = [] },
+            .SparseOnly => {
+                dense_open = move sparse_open
+                sparse_open = []
+            },
+            .Fused => {},
+        }
+        let weight = if sparse_open.is_empty() { 1.0 } else { alpha }
+        let fused = fuse(weight, move dense_open, move sparse_open, docs_of.len(), POOL)
+        if !fused.is_empty() {
+            let top = fused[0].score
+            for h in fused {
+                for d in docs_of[h.row] { relevance.insert(d, h.score / top) }
+            }
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(query)
+    let terms = query_terms(meant)
+    let configured = config_scores(descriptions(project, context), terms)
+    let ranked: Vec<Scored> = []
+    for i in 0..docs.len() {
+        if !allowed[i] { continue }
+        if query.is_empty() {
+            if docs[i].runs > 0 { ranked.push(Scored { doc: i, score: 0.0, last_run: docs[i].last_run, exact: 0, semantic: false }) }
+            continue
+        }
+        let command = command_parts(docs[i].key).command.clone()
+        let primary = primary_of(docs[i].key)
+        let text = if command == primary { command.clone() } else { "$command\n$primary" }
+        if docs[i].intent is .Some(intent) { text = "$text\n$intent" }
+        let exact = exact_match(text, lower)
+        let (share, matched) = coverage(text, terms)
+        let described = std.f64.min(configured.lookup(primary) ?? 0.0, 1.0)
+        let semantic = relevance.lookup(i)
+        if semantic.is_none() && exact == 0 && matched == 0 && described == 0.0 && !picks.contains(docs[i].key.clone()) { continue }
+        let key = docs[i].key.clone()
+        // What the signals of `rank.blood` added for this command.
+        let lifted = if board.scores.lookup(key.clone()) is .Some(after) && before.lookup(key.clone()) is .Some(was) && was > 0.0 { after / was - 1.0 } else { 0.0 }
+        let picked = picks.lookup(key) ?? 0.0
+        let ran = docs[i].runs > 0
+        let here = docs[i].runs_here.to_f64() / std.num.max(docs[i].runs, 1).to_f64()
+        let project_share = docs[i].runs_project.to_f64() / std.num.max(docs[i].runs, 1).to_f64()
+        let task = scripted.contains(primary.clone()) || hinted.contains(primary.clone())
+        let relevant = semantic ?? share
+        if picked > 0.0 { relevant = std.f64.max(relevant, std.f64.min(0.5 + 0.25 * picked, 1.0)) }
+        let score: f64 = 0.0
+        if literal || engine.dense.is_empty() {
+            // smcli's rerank of literal matches.
+            let boost = 1.0 + 0.15 * std.f64.ln(1.0 + docs[i].frecency)
+            if docs[i].runs_here > 0 {
+                boost += 1.1 * std.f64.min(here + 0.25, 1.0)
+            } else if docs[i].runs_project > 0 && context.uses("project") {
+                boost += std.f64.min(project_share + 0.25, 1.0)
+            } else if docs[i].runs_kind > 0 && context.uses("kind") {
+                boost += 0.2 * std.f64.min(docs[i].runs_kind.to_f64() / docs[i].runs.to_f64() + 0.25, 1.0)
+            }
+            if ran && r.now - docs[i].last_run < 604800.0 { boost += 0.1 }
+            if exact == 2 {
+                boost += 1.0
+                relevant = std.f64.max(relevant, 0.8)
+            }
+            if task { boost += if hinted.contains(primary.clone()) { 1.5 * share } else { 0.8 * share } }
+            boost += std.f64.min(0.25 * lifted, 1.0) + std.f64.min(0.75 * picked, 1.5) + 0.8 * described
+            if ran { boost = boost * (0.75 + 0.25 * docs[i].successes.to_f64() / docs[i].runs.to_f64()) }
+            score = relevant * std.f64.pow(boost, relevant)
+            score += exact.to_f64()
+        } else {
+            score = relevant + CONFIG_WEIGHT * described
+            // One shared word must not beat a near neighbour, so coverage counts from two terms.
+            if matched >= 2 { score += COVERAGE_WEIGHT * share * share }
+            if docs[i].runs_here > 0 {
+                score += HERE_WEIGHT
+            } else if docs[i].runs_project > 0 && context.uses("project") {
+                score += PROJECT_WEIGHT
+            } else if docs[i].runs_kind > 0 && context.uses("kind") {
+                score += std.f64.min(0.005 * std.f64.ln(1.0 + docs[i].runs_kind.to_f64()), 0.01)
+            }
+            score += std.f64.min(USAGE_WEIGHT * std.f64.ln(1.0 + docs[i].frecency), 0.03)
+            if task { score += TASK_WEIGHT }
+            // smcli's head and coverage bonuses: naming the program counts.
+            if program_of(primary) is .Some(program) && terms.contains(std.text.ascii_lower_str(program)) { score += 0.02 }
+            score += 0.005 * share
+            score += std.f64.min(0.02 * lifted, 0.1) + std.f64.min(0.05 * picked, 0.1)
+            if ran { score = score * (0.75 + 0.25 * docs[i].successes.to_f64() / docs[i].runs.to_f64()) }
+            score += exact.to_f64()
+        }
+        ranked.push(Scored { doc: i, score, last_run: docs[i].last_run, exact, semantic: semantic.is_some() })
+    }
+    ranked.sort_by(scored_order)
+
+    let out: Vec<SearchHit> = []
+    for n in 0..std.num.min(r.limit, ranked.len()) {
+        let s = ranked[n]
+        let i = s.doc
+        let parts = command_parts(docs[i].key)
+        let primary = primary_of(docs[i].key)
+        let why: Vec<str> = []
+        if !query.is_empty() { why.push(if s.exact == 2 { "exact words" } else if s.semantic { "semantic match" } else { "keyword match" }) }
+        if docs[i].runs_here > 0 { why.push("used here") } else if docs[i].runs_project > 0 { why.push("used in this project") }
+        if configured.contains(primary.clone()) { why.push("project config match") }
+        if board.reasons.get_cloned(docs[i].key.clone()) is .Some(lines) {
+            for line in lines { why.push(line.clone()) }
+        }
+        if context.uses("path") && r.path is .Some(path) && shell_words(primary) is .Some(words) && !words.is_empty() && on_path(words[0], path) {
+            why.push("program found in PATH")
+        }
+        let ran = docs[i].runs > 0
+        out.push(SearchHit {
+            command: parts.command.clone(),
+            expanded_command: parts.expanded.clone(),
+            runs: docs[i].runs,
+            last_run: if ran { .Some("${iso_millis(docs[i].last_run)[0..19]}Z") } else { .None },
+            last_directory: if ran { .Some(docs[i].last_directory.clone()) } else { .None },
+            last_exit_code: if ran { .Some(docs[i].last_exit_code) } else { .None },
+            source: if ran { "captured" } else { "project" },
+            author: docs[i].author.clone(),
+            intent: docs[i].intent.clone(),
+            flags: command_flags(primary),
+            frecency: docs[i].frecency,
+            successes: docs[i].successes,
+            runs_here: docs[i].runs_here,
+            runs_project: docs[i].runs_project,
+            why: if why.is_empty() { .None } else { .Some(move why) },
+        })
+    }
+    out
+}
+
+pub fn search_json(hits: Vec<SearchHit>) -> str {
+    std.json.encode_pretty(hits)
+}
+
+pub fn search_text(hits: Vec<SearchHit>) -> str {
+    if hits.is_empty() { return "No matching commands.\n" }
+    let out = ""
+    for i in 0..hits.len() {
+        let line = hits[i].command.clone()
+        if hits[i].expanded_command is .Some(e) { line = "$line  ↦ $e" }
+        let details = "runs=${hits[i].runs}"
+        if hits[i].last_run is .Some(last) { details = "$details  last=$last" }
+        if hits[i].last_exit_code is .Some(code) { details = "$details  exit=$code" }
+        if hits[i].last_directory is .Some(d) { details = "$details  ${escape_controls(d)}" }
+        if hits[i].runs_here > 0 { details = "$details  here=${hits[i].runs_here}" }
+        out.push("${visible(line)}\n    $details\n")
+        if hits[i].why is .Some(why) { out.push("    why: ${escape_controls(std.text.join(why, ", "))}\n") }
+    }
+    out
+}
+
+// ---- times ----
+
+/// Seconds since 1970. Std has no accessor, so this reads the civil fields.
+pub fn epoch_of(at: std.time.Timestamp) -> f64 {
+    let text = std.time.format_civil(std.time.utc(at), "%Y %m %d %H %M %S %N")
+    let n: Vec<i64> = []
+    for part in text.split(" ") {
+        n.push(std.num.parse_i64(part) catch { std.Malformed {} | std.Overflow {} => 0 })
+    }
+    let year = if n[1] <= 2 { n[0] - 1 } else { n[0] }
+    let month = if n[1] <= 2 { n[1] + 9 } else { n[1] - 3 }
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + n[2] - 1 - 719468
+    (days * 86400 + n[3] * 3600 + n[4] * 60 + n[5]).to_f64() + n[6].to_f64() / 1000000000.0
+}
+
+/// `30m`, `12h`, `7d`, `2w` ago, a date (UTC midnight) or an ISO 8601 time, as seconds since 1970.
+pub fn parse_time(value: str, now: f64) -> Option<f64> {
+    let n = value.len()
+    if n >= 2 {
+        let unit = value.byte(n - 1)
+        let scale: f64 = if unit == 'm' { 60.0 } else if unit == 'h' { 3600.0 } else if unit == 'd' { 86400.0 } else if unit == 'w' { 604800.0 } else { 0.0 }
+        if scale > 0.0 {
+            let count = std.num.parse_u64(value[0..n - 1]) catch { std.Malformed {} | std.Overflow {} => 0 }
+            if count > 0 { return .Some(now - count.to_f64() * scale) }
+            return .None
+        }
+    }
+    for i in 0..n { if value.byte(i) >= 128 { return .None } }
+    if n < 10 { return .None }
+    let text = if n == 10 { "${value}T00:00:00Z" } else { value.clone() }
+    if n > 10 && !text.ends_with("Z") && !text[10..text.len()].contains("+") && !text[10..text.len()].contains("-") {
+        text = "${text}Z"
+    }
+    let at = std.time.parse_rfc3339(text) catch { std.Malformed {} => return .None }
+    .Some(epoch_of(at))
+}
+
+// ---- cache files ----
+
+/// The embedding texts of the whole history, without hmm's and smcli's own commands.
+priv fn history_texts(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let board = Board {}
+    let docs = load_docs(mut db, "/", 0.0, RankContext {}, mut board)?
+    let seen: Set<str> = Set.new()
+    let texts: Vec<str> = []
+    for d in docs {
+        let text = command_text(primary_of(d.key), d.intent)
+        if seen.insert(text.clone()) { texts.push(move text) }
+    }
+    texts
+}
+
+pub struct CacheFile {
+    pub name: str
+    pub sparse: bool
+    pub id: str
+    pub bytes: u64
+}
+
+/// The cache files in `dir` that hmm wrote: its file names with its first eight bytes.
+pub fn cache_files(dir: str) -> Vec<CacheFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<CacheFile> = []
+    if !std.sys.Fs.exists(dir)? { return out }
+    for entry in std.sys.Fs.list(dir)? {
+        let name = entry.name.clone()
+        let sparse = name.starts_with("sparse-")
+        if !(sparse || name.starts_with("dense-")) || !name.ends_with(".vec") { continue }
+        let id = name[if sparse { 7 } else { 6 }..name.len() - 4].clone()
+        let digits = !id.is_empty()
+        for i in 0..id.len() { digits = digits && std.text.is_ascii_digit(id.byte(i)) }
+        if !digits { continue }
+        let path = std.path.join(dir, name)
+        if std.sys.Fs.lstat(path)?.kind is .Symlink { continue }
+        let data = std.sys.Fs.read(path)?
+        if data.len() < 8 || std.bytes.load_u64_le(data.view_of(), 0) != CACHE_MAGIC { continue }
+        out.push(CacheFile { name: move name, sparse, id: move id, bytes: data.len() })
+    }
+    out
+}
+
+/// Drops the cached rows of commands that are no longer in the history. No model is needed.
+pub fn scrub_caches(mut db: bsqlite.Database, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    let files = cache_files(dir)?
+    if files.is_empty() { return }
+    let texts = history_texts(mut db)?
+    for f in files {
+        let cache = Cache.open(dir, f.id, f.sparse, texts.view_of())
+        // A damaged file gives no rows and would keep its old bytes.
+        if cache.missing().len() == texts.len() {
+            std.sys.Fs.remove(std.path.join(dir, f.name))?
+        } else {
+            cache.save()?
+        }
+    }
+}
+
+/// Encodes the whole history into new caches. Returns the number of texts.
+pub fn reindex(mut db: bsqlite.Database, engine: Engine) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    for f in cache_files(engine.cache)? { std.sys.Fs.remove(std.path.join(engine.cache, f.name))? }
+    let texts = history_texts(mut db)?
+    let _ = engine.scan(texts.view_of(), "hmm", true)
+    texts.len()
+}

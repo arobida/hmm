@@ -64,3 +64,25 @@ test "cli: suggest and context" {
     assert parse_args(["suggest", "--", "--json"])? == Action.Suggest { prefix: "--json", dir: .None, limit: 10, json: false }
     assert parse_args(["context", "--json"])? == Action.Context { dir: .None, json: true }
 }
+
+test "search options" {
+    let .Search { query, flag, limit, dir, .. } = parse_args(["search", "find", "--flag", "-r", "-n", "3", "--dir=/a", "--", "-x"])? else {
+        assert false
+        return
+    }
+    assert query == "find -x"
+    assert flag == .Some("-r")
+    assert limit == 3
+    assert dir == .Some("/a")
+    let bad: Vec<Vec<str>> = [["search", "--limit", "0"], ["search", "--dir", "rel"], ["search", "--nope", "1"], ["search", "--since"], ["reindex", "--x"]]
+    for args in bad {
+        let refused = false
+        let _ = parse_args(args) catch {
+            UsageError.Usage { .. } => {
+                refused = true
+                continue
+            },
+        }
+        assert refused
+    }
+}

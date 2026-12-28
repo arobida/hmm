@@ -1,0 +1,856 @@
+// The quality benchmark: smcli's `ranking.rs`, over real directories, the real models and a real database.
+// Tests skip when the dense model is not on this machine (`HMM_BENCH_MODEL` names another folder).
+// The "held-out" cohorts are the final measurement: they run only with `HMM_BENCH_HELDOUT=1`.
+// Constants in `search.blood` are tuned on "tuning" and "reproduction" only.
+//
+// Pending for phase 4, because they need the tldr command index: `rank_command_bridge_eval`
+// (`BRIDGE_CASES`) and the command-index recall of the searches below.
+namespace hmm
+
+priv const BENCH_NOW: f64 = 1800000000.0
+
+priv struct Case {
+    cohort: str
+    group: str
+    suggest: bool
+    directory: str
+    query: str
+    expected: str
+    forbidden: Option<str> = .None
+    session: Option<str> = .None
+}
+
+priv struct Question {
+    query: str
+    expected: Vec<str>
+    cohort: str
+    top: u64
+}
+
+priv struct Alias {
+    typed: str
+    expanded: str
+    queries: Vec<str>
+}
+
+priv struct World {
+    root: str
+    sequence: u64 = 0
+    runs: Vec<Command> = []
+}
+
+priv fn World.path(w: World, relative: str) -> str { "${w.root}/$relative" }
+
+priv fn World.add(mut w: World, command: str, expanded: Option<str>, directory: str, at: f64, session: str) {
+    w.sequence += 1
+    w.runs.push(Command {
+        uuid: "u${w.sequence}",
+        session: Session { id: session.clone(), user: "bench", host: "h", shell: "zsh" },
+        // A distinct offset per run keeps equal times from deciding rankings by insertion order.
+        started_at: at + w.sequence.to_f64() * 0.0001,
+        directory: w.path(directory),
+        command: command.clone(),
+        expanded_command: expanded.clone(),
+        exit_code: 0,
+    })
+}
+
+priv fn World.run(mut w: World, command: str, directory: str, at: f64, session: str, exit: i64) {
+    w.add(command, .None, directory, at, session)
+    assert exit == 0
+}
+
+/// `count` runs spread over `span` days from `from` days ago, each in its own session.
+priv fn World.habit_with(mut w: World, command: str, directory: str, count: u64, from: f64, span: f64) {
+    for i in 0..count {
+        let age = from + span * i.to_f64() / std.num.max(count - 1, 1).to_f64()
+        let session = "x${w.sequence}"
+        w.run(command, directory, BENCH_NOW - age * 86400.0, session, 0)
+    }
+}
+
+priv fn World.habit(mut w: World, command: str, directory: str, count: u64) {
+    w.habit_with(command, directory, count, 0.5, 10.0)
+}
+
+/// `first` followed by `second` in one session, `count` times.
+priv fn World.pair(mut w: World, first: str, second: str, directory: str, count: u64) {
+    for i in 0..count {
+        let at = BENCH_NOW - (0.5 + 10.0 * i.to_f64() / std.num.max(count - 1, 1).to_f64()) * 86400.0
+        let session = "p${w.sequence}"
+        w.run(first, directory, at, session, 0)
+        w.run(second, directory, at + 5.0, session, 0)
+    }
+}
+
+priv fn World.file(w: World, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = w.path(path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) catch { NotFound => "." })?
+    std.sys.Fs.write(full, std.bytes.of_str(text))?
+}
+
+priv fn World.layout(w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for repository in ["webapp", "mono", "api", "rebasing", "merging"] {
+        w.file("$repository/.git/HEAD", "ref: refs/heads/main\n")?
+    }
+    w.file("rebasing/.git/rebase-merge/done", "x\n")?
+    w.file("merging/.git/MERGE_HEAD", "x\n")?
+    w.file("webapp/package.json", r#"{"name":"webapp","scripts":{"dev":"vite","build":"vite build","test":"vitest","lint":"eslint .","storybook":"storybook dev"}}"#)?
+    w.file("mono/package.json", r#"{"name":"mono","scripts":{"dev":"turbo dev"}}"#)?
+    w.file("mono/packages/ui/package.json", r#"{"name":"ui","scripts":{"docs":"typedoc","test":"vitest"}}"#)?
+    w.file("mono/packages/core/package.json", r#"{"name":"core","scripts":{"bundle":"rollup -c"}}"#)?
+    w.file("api/Package.swift", "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"api\", targets: [\n    .executableTarget(name: \"App\"), .target(name: \"Lib\"), .testTarget(name: \"AppTests\"),\n])")?
+    w.file("tools/Makefile", ".PHONY: lint fmt release docs\nlint:\n\techo lint\nfmt:\n\techo fmt\nrelease:\n\techo release\ndocs:\n\techo docs\n")?
+    for directory in ["notes", "other", "api/Sources/App", "api/Sources/Lib", "mono/packages/ui/src", "mono/packages/ui/stories", "bun", "smcli", "flags", "revisions", "rare-exact", "quoted", "longtail", "camel", "intent", "coldstart", "heldout", "kindout", "alias-eval"] {
+        std.sys.Fs.make_dir_all(w.path(directory))?
+    }
+    for directory in ["kinda", "kindb"] { w.file("$directory/Cargo.toml", "[package]\nname = \"k\"\n")? }
+    for directory in ["kindc", "kindd"] { w.file("$directory/go.mod", "module k\n")? }
+    w.file("kindnode/package.json", r#"{"name":"kindnode"}"#)?
+    w.file("coldstart/package.json", r#"{"name":"coldstart","scripts":{"storybook":"storybook dev","build":"vite build"}}"#)?
+}
+
+priv fn World.natural(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.file("natural/Makefile", "# Project task: Installs the release build on this machine\ninstall:\n\ttouch installed\n# Project task: Runs tests\ntest:\n\ttrue\n# Project task: Formats every hand-written markdown doc\ndocs:\n\ttrue\n# Project task: Clean rebuild from scratch\nfresh:\n\ttrue\n# Project task\nroutine:\n\ttrue\n")?
+    w.file("natural/justfile", "lint:\n    true\n")?
+    w.file("natural/package.json", r#"{"scripts":{"storybook":"storybook dev"}}"#)?
+    for command in ["make install", "make test", "make docs", "make fresh", "pi --model openai/gpt-6.1-sol --thinking low", "git commit", "git push", "open .", "gst"] {
+        w.habit(command, "natural", 4)
+    }
+    for command in ["pi", "pi list", "pi config", "oc mini -m openai/gpt-6.1-sol", "codex -m openai/gpt-6.1-sol", "build", "docs", "bun run", "deno run", "swift build -c release", "make toast"] {
+        w.habit(command, "natural", 20)
+    }
+}
+
+// ---- running ----
+
+@derive(Copy)
+priv struct Score {
+    cases: u64 = 0
+    reciprocal: f64 = 0.0
+    first: u64 = 0
+    third: u64 = 0
+}
+
+priv fn Score.add(mut s: Score, rank: u64) {
+    s.cases += 1
+    if rank > 0 { s.reciprocal += 1.0 / rank.to_f64() }
+    if rank == 1 { s.first += 1 }
+    if rank > 0 && rank <= 3 { s.third += 1 }
+}
+
+priv fn Score.mrr(s: Score) -> f64 { s.reciprocal / s.cases.to_f64() }
+priv fn Score.top1(s: Score) -> f64 { s.first.to_f64() / s.cases.to_f64() }
+priv fn Score.top3(s: Score) -> f64 { s.third.to_f64() / s.cases.to_f64() }
+
+priv fn thousandths(v: f64) -> str {
+    let n = (v * 1000.0 + 0.5).to_u64()
+    "${n / 1000}.${n % 1000 / 100}${n % 100 / 10}${n % 10}"
+}
+
+priv fn Score.line(s: Score) -> str {
+    "MRR ${thousandths(s.mrr())}  top1 ${thousandths(s.top1())}  top3 ${thousandths(s.top3())}  n=${s.cases}"
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn bench_dense() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("HMM_BENCH_MODEL") ?? "${std.sys.Env.var("HOME") ?? ""}/Dev/Apps/smcli/Models/blink-shell"
+    if std.sys.Fs.exists("$dir/model.safetensors")? { .Some(move dir) } else { .None }
+}
+
+priv fn position(found: Vec<str>, expected: str) -> u64 {
+    for i in 0..found.len() { if found[i] == expected { return i + 1 } }
+    0
+}
+
+priv fn bench_search(mut db: bsqlite.Database, w: World, engine: Engine, mode: Retrieval, directory: str, query: str, session: Option<str>, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let out: Vec<str> = []
+    for hit in search_with(mut db, SearchRequest { query: query.clone(), limit, directory: w.path(directory), now: BENCH_NOW, user: "bench", session: session.clone() }, engine, mode)? {
+        out.push(hit.command.clone())
+    }
+    out
+}
+
+/// Stores the world's runs and picks in a new database.
+priv fn bench_store(w: World, path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let db = open_store(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.transaction_immediate({ tx => bench_rows(mut tx, w)? })?
+    db
+}
+
+priv fn bench_rows(mut db: bsqlite.Database, w: World) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..w.runs.len() { let _ = insert_rows(mut db, w.runs[i])? }
+    for pick in selections() {
+        let (query, command, days) = pick
+        let _ = db.exec_params(
+            "insert into command_selections (query, command, kind, directory, selected_at) values (?, ?, 'suggest', ?, ?)",
+            [bsqlite.OwnedVal.text(query), bsqlite.OwnedVal.text(command), bsqlite.OwnedVal.text(w.path("notes")), bsqlite.OwnedVal.Real(BENCH_NOW - days * 86400.0)],
+        )?
+    }
+}
+
+priv fn model_name(mode: Retrieval) -> str {
+    match mode { .Fused => "fused", .DenseOnly => "dense only", .SparseOnly => "sparse only" }
+}
+
+// ---- the fixed query set ----
+
+priv fn fixed_set(dense: str, root: str, modes: Vec<Retrieval>, heldout: bool) needs { std.sys.Host } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    let w = World { root: root.clone() }
+    w.layout()?
+    w.history()
+    let db = bench_store(w, "$root/history.db")?
+    defer bsqlite.Database.close(move db)
+    let engine = Engine.load("$root/cache", dense, sparse_model_dir())
+    assert engine.notice.is_none()
+    std.sys.Fs.make_dir_all("$root/cache")?
+    let keys: Vec<str> = []
+    for i in 0..w.runs.len() { keys.push(command_key(w.runs[i].command, w.runs[i].expanded_command)) }
+    let cases = ranking_cases()
+    let long = std.text.join(Vec.filled<str>(1500, "x"), "")
+    for word in ["ALPHA", "BETA"] {
+        cases.push(Case { cohort: "Adversarial", group: "long-tail", suggest: false, directory: "longtail", query: word.clone(), expected: "$long $word" })
+    }
+    for mode in modes {
+        let groups: Map<str, Score> = Map.new()
+        let literal_original = Score {}
+        let failures: Vec<str> = []
+        for i in 0..cases.len() {
+            if (cases[i].cohort == "HeldOut") != heldout { continue }
+            // Suggestions use no model.
+            if cases[i].suggest && mode != .Fused { continue }
+            let found: Vec<str> = []
+            if cases[i].suggest {
+                for s in suggest(mut db, SuggestRequest { user: "bench", directory: w.path(cases[i].directory), prefix: cases[i].query.clone(), limit: 10, now: BENCH_NOW, session: cases[i].session.clone(), path: .None, off: Set.new() })? {
+                    found.push(s.command.clone())
+                }
+            } else {
+                found = bench_search(mut db, w, engine, mode, cases[i].directory, cases[i].query, cases[i].session, 10)?
+            }
+            let rank = position(found, cases[i].expected)
+            let literal = !cases[i].suggest && is_literal(cases[i].query, keys.view_of())
+            let key = "${cases[i].cohort} ${if cases[i].suggest { "suggest" } else { "search" }}"
+            let score = groups.remove(key.clone()) ?? Score {}
+            score.add(rank)
+            groups.insert(move key, move score)
+            if literal && cases[i].cohort == "Original" { literal_original.add(rank) }
+            if rank != 1 {
+                let shown = if cases[i].query.len() > 60 { cases[i].query[0..60].clone() } else { cases[i].query.clone() }
+                let above = if cases[i].query.len() > 60 { "" } else { std.text.join(found.slice(0, std.num.min(if rank == 0 { 4 } else { rank - 1 }, found.len())), " | ") }
+                say("  miss ${model_name(mode)} ${cases[i].cohort} ${cases[i].group} '$shown': rank $rank behind $above")
+            }
+            if cases[i].cohort == "Adversarial" && cases[i].group != "intent" && (cases[i].suggest || literal) && rank != 1 {
+                failures.push("adversarial ${cases[i].group} rank $rank")
+            }
+            if cases[i].forbidden is .Some(bad) {
+                let at = position(found, bad)
+                if at > 0 && at <= 3 { failures.push("forbidden '$bad' at rank $at") }
+            }
+        }
+        for key in groups.keys_view() {
+            if groups.get_view(key.clone()) is .Some(score) { say("${model_name(mode)} $key: ${score.clone().line()}") }
+        }
+        if !heldout {
+            say("${model_name(mode)} Original literal search: ${literal_original.line()} (floor MRR 0.954 top1 0.909)")
+        }
+        if mode == .Fused {
+            if !heldout && (literal_original.mrr() < 0.954 || literal_original.top1() < 0.909) { failures.push("original literal search below its floor") }
+            for f in failures { say("  FAIL $f") }
+            assert failures.is_empty()
+        }
+    }
+}
+
+// ---- natural language ----
+
+priv fn floor_of(cohort: str) -> (f64, f64, f64) {
+    match cohort {
+        "held-out" => (22.0 / 27.0, 7.0 / 9.0, 8.0 / 9.0),
+        "reproduction" => (0.875, 0.8, 0.9),
+        "tuning" => (5.0 / 6.0, 0.8, 0.9),
+        _ => (1.0, 1.0, 1.0),
+    }
+}
+
+priv fn natural_set(dense: str, root: str, modes: Vec<Retrieval>, heldout: bool) needs { std.sys.Host } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    // smcli's natural-language world sits on top of the fixed one.
+    let w = World { root: root.clone() }
+    w.layout()?
+    w.history()
+    w.natural()?
+    let db = bench_store(w, "$root/history.db")?
+    defer bsqlite.Database.close(move db)
+    let engine = Engine.load("$root/cache", dense, sparse_model_dir())
+    assert engine.notice.is_none()
+    std.sys.Fs.make_dir_all("$root/cache")?
+    let asked = questions()
+    for mode in modes {
+        let scores: Map<str, Score> = Map.new()
+        let failures: Vec<str> = []
+        for i in 0..asked.len() {
+            if (asked[i].cohort == "held-out") != heldout { continue }
+            let found = bench_search(mut db, w, engine, mode, "natural", asked[i].query, .None, 10)?
+            for expected in asked[i].expected {
+                let rank = position(found, expected)
+                let score = scores.remove(asked[i].cohort.clone()) ?? Score {}
+                score.add(rank)
+                scores.insert("${asked[i].cohort}", move score)
+                if asked[i].top > 0 && (rank == 0 || rank > asked[i].top) {
+                    failures.push("${asked[i].cohort} '${asked[i].query}' wanted '$expected' in top ${asked[i].top}, rank $rank")
+                }
+                if rank != 1 && mode == .Fused {
+                    say("  NL ${asked[i].cohort} '${asked[i].query}' '$expected': rank $rank behind ${std.text.join(found.slice(0, std.num.min(if rank == 0 { 4 } else { rank - 1 }, found.len())), " | ")}")
+                }
+            }
+        }
+        for cohort in scores.keys_view() {
+            if scores.get_view(cohort.clone()) is .Some(found) {
+                let score = found.clone()
+                let (mrr, top1, top3) = floor_of(cohort)
+                let met = score.mrr() + 0.000000000001 >= mrr && score.top1() >= top1 && score.top3() >= top3
+                say("${model_name(mode)} NL $cohort: ${score.line()} (mark ${thousandths(mrr)} ${thousandths(top1)} ${thousandths(top3)}) ${if met { "met" } else { "MISSED" }}")
+                if !met { failures.push("$cohort below its mark") }
+            }
+        }
+        for f in failures { say("  ${model_name(mode)} FAIL $f") }
+        if mode == .Fused { assert failures.is_empty() }
+    }
+}
+
+// ---- recorded aliases ----
+
+priv fn alias_score(dense: str, root: str, expanded: bool) -> Score needs { std.sys.Host } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    let w = World { root: root.clone() }
+    std.sys.Fs.make_dir_all(w.path("alias-eval"))?
+    let all = aliases()
+    for command in distractors() {
+        for i in 0..2 { w.add(command, .None, "alias-eval", BENCH_NOW - 10.0 + i.to_f64(), "a") }
+    }
+    for n in 0..all.len() {
+        let spelled: Option<str> = if expanded && safe_expansion(all[n].expanded) { .Some(all[n].expanded.clone()) } else { .None }
+        for i in 0..2 { w.add(all[n].typed, spelled, "alias-eval", BENCH_NOW - 10.0 + i.to_f64(), "a") }
+    }
+    let db = bench_store(w, "$root/history.db")?
+    defer bsqlite.Database.close(move db)
+    std.sys.Fs.make_dir_all("$root/cache")?
+    let engine = Engine.load("$root/cache", dense, sparse_model_dir())
+    let score = Score {}
+    for n in 0..all.len() {
+        for query in all[n].queries {
+            score.add(position(bench_search(mut db, w, engine, .Fused, "alias-eval", query, .None, 20)?, all[n].typed))
+        }
+    }
+    score
+}
+
+// ---- tests ----
+
+/// An empty folder of this name, with symlinks resolved.
+priv fn scratch(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "hmm-bench-$name")
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all("$dir/a")?
+    std.sys.Fs.make_dir_all("$dir/b")?
+    std.sys.Fs.resolve(dir)?
+}
+
+test "bench: the fixed query set stays above smcli's floors" {
+    provide { std.sys.Host } {
+        if bench_dense()? is .Some(dense) {
+            let root = scratch("fixed")?
+            fixed_set(dense, root, [.Fused], false)?
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "bench: natural-language questions reach smcli's pass marks" {
+    provide { std.sys.Host } {
+        if bench_dense()? is .Some(dense) {
+            let root = scratch("natural")?
+            natural_set(dense, root, [.Fused], false)?
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "bench: recording alias expansions beats the typed alias" {
+    provide { std.sys.Host } {
+        if bench_dense()? is .Some(dense) {
+            let root = scratch("alias")?
+            let typed = alias_score(dense, "$root/a", false)?
+            let expanded = alias_score(dense, "$root/b", true)?
+            say("alias typed-only: ${typed.line()}")
+            say("alias expanded: ${expanded.line()}")
+            assert expanded.mrr() > typed.mrr()
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+// Only prints: what each scan finds alone.
+test "bench: dense, sparse and fused compared" {
+    assert !questions().is_empty()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("HMM_BENCH_COMPARE") is .Some(_) && bench_dense()? is .Some(dense) {
+            for heldout in [false, true] {
+                if heldout && std.sys.Env.var("HMM_BENCH_HELDOUT").is_none() { continue }
+                let modes: Vec<Retrieval> = [.DenseOnly, .SparseOnly, .Fused]
+                let root = scratch("compare")?
+                // The floors are asserted by the tests above, so here the fused run goes last.
+                natural_set(dense, "$root/a", modes, heldout)?
+                fixed_set(dense, "$root/b", modes, heldout)?
+            std.sys.Fs.remove_tree(root)?
+            }
+        }
+    }
+}
+
+test "bench: held-out cohorts, the final measurement" {
+    assert !questions().is_empty()
+    provide { std.sys.Host } {
+        if std.sys.Env.var("HMM_BENCH_HELDOUT") is .Some(_) && bench_dense()? is .Some(dense) {
+            let root = scratch("heldout")?
+            natural_set(dense, "$root/a", [.Fused], true)?
+            fixed_set(dense, "$root/b", [.Fused], true)?
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+// ---- data, converted from ranking.rs and its fixtures ----
+
+priv fn World.history(mut w: World) {
+    w.habit("npm run dev", "webapp", 14)
+    w.habit("npm run build", "webapp", 8)
+    w.habit("npm test", "webapp", 12)
+    w.habit("git status", "webapp", 50)
+    w.habit("git diff", "webapp", 20)
+    w.habit("swift build", "api/Sources/Lib", 50)
+    w.habit("swift test --filter Lib", "api/Sources/Lib", 12)
+    w.habit("swift package update", "api/Sources/Lib", 6)
+    w.habit("swift package resolve", "api/Sources/App", 6)
+    w.habit("swift test --parallel", "tools", 16)
+    w.habit("swift build -c release", "tools", 15)
+    w.habit("make release", "other", 25)
+    w.habit("ls -la", "notes", 30)
+    w.habit("bun i", "bun", 10)
+    w.habit("bun i usearch", "bun", 5)
+    w.habit("bun create react-app", "bun", 3)
+    w.habit("cargo build", "smcli", 8)
+    w.habit("npm run dev", "mono", 14)
+    w.habit_with("npm run docs", "mono/packages/ui/stories", 12, 0.5, 8.0)
+    w.habit("npm run bundle", "mono/packages/core", 20)
+    w.pair("git add -A", "git commit -m wip", "other", 14)
+    w.pair("git add -A", "git status", "other", 2)
+    w.pair("git add -A", "git diff --staged", "other", 1)
+    w.habit("git commit --amend", "other", 30)
+    w.pair("make fmt", "make lint", "tools", 10)
+    w.habit("docker ps", "notes", 30)
+    w.habit("docker logs -f web", "notes", 10)
+    w.habit("docker compose up -d", "notes", 6)
+    w.habit("git ls-files", "other", 20)
+    w.habit("git log --oneline -20", "other", 8)
+    w.habit("git rebase -i HEAD~3", "other", 3)
+    w.habit_with("git rebase --continue", "other", 2, 20.0, 5.0)
+    w.habit("git merge main", "other", 9)
+    w.habit("git mergetool", "other", 2)
+    w.habit_with("git merge --abort", "other", 1, 25.0, 1.0)
+    w.habit("git cherry-pick --continue", "other", 4)
+    w.run("git add -A", "notes", BENCH_NOW - 30.0, "live1", 0)
+    w.run("make fmt", "notes", BENCH_NOW - 40.0, "live2", 0)
+    w.habit_with("git reset --hard HEAD", "flags", 20, 0.5, 10.0)
+    w.run("git reset --soft HEAD", "flags", BENCH_NOW - 1.0, "flags1", 0)
+    w.habit_with("git reset HEAD~10", "revisions", 10, 0.5, 10.0)
+    w.run("git reset HEAD~1", "revisions", BENCH_NOW - 1.0, "rev1", 0)
+    w.habit_with("git checkout main", "rare-exact", 25, 0.5, 10.0)
+    w.run("git checkout main-branch", "rare-exact", BENCH_NOW - 5.0, "rare1", 0)
+    w.habit_with("cat my-file.txt", "quoted", 15, 0.5, 10.0)
+    w.run(r#"cat "my file.txt""#, "quoted", BENCH_NOW - 1.0, "quoted1", 0)
+    let prefix = std.text.join(Vec.filled<str>(1500, "x"), "")
+    let alpha = "$prefix ALPHA"
+    let beta = "$prefix BETA"
+    w.run(alpha, "longtail", BENCH_NOW - 2.0, "long1", 0)
+    w.run(beta, "longtail", BENCH_NOW - 1.0, "long2", 0)
+    w.run("xcodebuild -scheme FooBarTests", "camel", BENCH_NOW - 1.0, "camel1", 0)
+    w.run("run FooBar", "camel", BENCH_NOW - 2.0, "camel2", 0)
+    w.run("run Foo", "camel", BENCH_NOW - 3.0, "camel3", 0)
+    w.run("run Bar", "camel", BENCH_NOW - 4.0, "camel4", 0)
+    w.habit_with("git commit --amend", "intent", 10, 0.5, 10.0)
+    w.run("git reset --soft HEAD~1", "intent", BENCH_NOW - 1.0, "intent1", 0)
+    w.run("git log --oneline -20", "intent", BENCH_NOW - 2.0, "intent2", 0)
+    w.run("lsof -i :3000", "intent", BENCH_NOW - 5.0, "intent5", 0)
+    w.run("du -sh * | sort -h", "intent", BENCH_NOW - 6.0, "intent6", 0)
+    w.run("git branch --merged | xargs git branch -d", "intent", BENCH_NOW - 7.0, "intent7", 0)
+    w.run("git diff", "intent", BENCH_NOW - 8.0, "intent8", 0)
+    w.run("curl -O https://example.com/file.tgz", "intent", BENCH_NOW - 9.0, "intent9", 0)
+    w.run("tar -xzf archive.tgz", "intent", BENCH_NOW - 10.0, "intent10", 0)
+    w.run("gh auth status", "intent", BENCH_NOW - 11.0, "intent11", 0)
+    w.run("find . -name '*.md'", "intent", BENCH_NOW - 14.0, "intent14", 0)
+    w.run("git branch", "intent", BENCH_NOW - 15.0, "intent15", 0)
+    w.habit("ktool nextest run", "kindb", 12)
+    w.habit("ktool new thing", "kindnode", 12)
+    w.habit("ktool deny check", "kindc", 12)
+    w.habit("ktool depgraph --all", "kindd", 12)
+    w.run("git status", "heldout", BENCH_NOW - 1.0, "held1", 0)
+    w.run("git stash", "heldout", BENCH_NOW - 2.0, "held2", 0)
+    w.run("make release", "heldout", BENCH_NOW - 1.0, "held3", 0)
+    w.run("make lint", "heldout", BENCH_NOW - 2.0, "held4", 0)
+    w.run("python server.py", "heldout", BENCH_NOW - 1.0, "held5", 0)
+    w.run("ruby client.rb", "heldout", BENCH_NOW - 2.0, "held6", 0)
+    w.run("python test.py", "heldout", BENCH_NOW - 3.0, "held7", 0)
+}
+
+priv fn ranking_cases() -> Vec<Case> {
+    [
+        Case { cohort: "Original", group: "directory", suggest: true, directory: "webapp", query: r#"npm run "#, expected: r#"npm run dev"# },
+        Case { cohort: "Original", group: "directory", suggest: true, directory: "api/Sources/Lib", query: r#"swift b"#, expected: r#"swift build"# },
+        Case { cohort: "Original", group: "directory", suggest: true, directory: "tools", query: r#"make r"#, expected: r#"make release"# },
+        Case { cohort: "Original", group: "directory", suggest: false, directory: "api/Sources/Lib", query: r#"build"#, expected: r#"swift build"# },
+        Case { cohort: "Original", group: "directory", suggest: false, directory: "webapp", query: r#"npm test"#, expected: r#"npm test"# },
+        Case { cohort: "Original", group: "project", suggest: true, directory: "api/Sources/App", query: r#"swift t"#, expected: r#"swift test --filter Lib"# },
+        Case { cohort: "Original", group: "project", suggest: true, directory: "mono/packages/ui/src", query: r#"npm run "#, expected: r#"npm run docs"# },
+        Case { cohort: "Original", group: "project", suggest: false, directory: "api/Sources/App", query: r#"swift test"#, expected: r#"swift test --filter Lib"# },
+        Case { cohort: "Original", group: "project", suggest: false, directory: "mono/packages/ui/src", query: r#"npm run"#, expected: r#"npm run docs"# },
+        Case { cohort: "Original", group: "project", suggest: true, directory: "api/Sources/App", query: r#"swift b"#, expected: r#"swift build"# },
+        Case { cohort: "Original", group: "project", suggest: true, directory: "api/Sources/Lib", query: r#"swift test"#, expected: r#"swift test --filter Lib"# },
+        Case { cohort: "Original", group: "project", suggest: false, directory: "api/Sources/App", query: r#"swift build"#, expected: r#"swift build"# },
+        Case { cohort: "Original", group: "project", suggest: false, directory: "mono/packages/core", query: r#"npm run"#, expected: r#"npm run bundle"# },
+        Case { cohort: "Original", group: "project", suggest: false, directory: "api/Sources/Lib", query: r#"swift package"#, expected: r#"swift package update"# },
+        Case { cohort: "Original", group: "transition", suggest: true, directory: "notes", query: r#"git "#, expected: r#"git commit -m wip"#, session: .Some(r#"live1"#) },
+        Case { cohort: "Original", group: "transition", suggest: true, directory: "notes", query: r#"make "#, expected: r#"make lint"#, session: .Some(r#"live2"#) },
+        Case { cohort: "Original", group: "transition", suggest: false, directory: "notes", query: r#"git commit"#, expected: r#"git commit -m wip"#, session: .Some(r#"live1"#) },
+        Case { cohort: "Original", group: "selection", suggest: true, directory: "other", query: r#"docker"#, expected: r#"docker compose up -d"# },
+        Case { cohort: "Original", group: "selection", suggest: true, directory: "other", query: r#"git l"#, expected: r#"git log --oneline -20"# },
+        Case { cohort: "Original", group: "selection", suggest: false, directory: "other", query: r#"start containers"#, expected: r#"docker compose up -d"# },
+        Case { cohort: "Original", group: "scripts", suggest: true, directory: "webapp", query: r#"npm run sto"#, expected: r#"npm run storybook"# },
+        Case { cohort: "Original", group: "scripts", suggest: true, directory: "tools", query: r#"make doc"#, expected: r#"make docs"# },
+        Case { cohort: "Original", group: "scripts", suggest: false, directory: "webapp", query: r#"storybook"#, expected: r#"npm run storybook"# },
+        Case { cohort: "Original", group: "scripts", suggest: false, directory: "tools", query: r#"docs"#, expected: r#"make docs"# },
+        Case { cohort: "Original", group: "guard", suggest: true, directory: "notes", query: r#"ls"#, expected: r#"ls -la"#, session: .Some(r#"live1"#) },
+        Case { cohort: "Original", group: "guard", suggest: true, directory: "rebasing", query: r#"git s"#, expected: r#"git status"# },
+        Case { cohort: "Original", group: "guard", suggest: true, directory: "webapp", query: r#"npm run b"#, expected: r#"npm run build"# },
+        Case { cohort: "Original", group: "guard", suggest: false, directory: "rebasing", query: r#"show running containers"#, expected: r#"docker ps"# },
+        Case { cohort: "Original", group: "filter", suggest: false, directory: "bun", query: r#"how do i create a new bun project"#, expected: r#"bun create react-app"# },
+        Case { cohort: "Original", group: "filter", suggest: false, directory: "smcli", query: r#"how do i build my smcli project"#, expected: r#"cargo build"# },
+        Case { cohort: "Original", group: "git state", suggest: true, directory: "rebasing", query: r#"git "#, expected: r#"git rebase --continue"# },
+        Case { cohort: "Original", group: "git state", suggest: true, directory: "merging", query: r#"git m"#, expected: r#"git merge --continue"# },
+        Case { cohort: "Original", group: "git state", suggest: false, directory: "rebasing", query: r#"continue"#, expected: r#"git rebase --continue"# },
+        Case { cohort: "Original", group: "git state", suggest: false, directory: "merging", query: r#"continue"#, expected: r#"git merge --continue"# },
+        Case { cohort: "Adversarial", group: "flag-variant", suggest: false, directory: "flags", query: r#"git reset --soft"#, expected: r#"git reset --soft HEAD"# },
+        Case { cohort: "Adversarial", group: "revision", suggest: false, directory: "revisions", query: r#"HEAD~1"#, expected: r#"git reset HEAD~1"# },
+        Case { cohort: "Adversarial", group: "rare-exact", suggest: false, directory: "rare-exact", query: r#"main-branch"#, expected: r#"git checkout main-branch"# },
+        Case { cohort: "Adversarial", group: "quoted-path", suggest: false, directory: "quoted", query: r#""my file.txt""#, expected: r#"cat "my file.txt""# },
+        Case { cohort: "Adversarial", group: "camelcase", suggest: false, directory: "camel", query: r#"bar tests"#, expected: r#"xcodebuild -scheme FooBarTests"# },
+        Case { cohort: "Adversarial", group: "camelcase", suggest: false, directory: "camel", query: r#"FooBar"#, expected: r#"run FooBar"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"undo the last commit but keep changes"#, expected: r#"git reset --soft HEAD~1"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"show recent commits"#, expected: r#"git log --oneline -20"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"what is using port 3000"#, expected: r#"lsof -i :3000"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"find the biggest files here"#, expected: r#"du -sh * | sort -h"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"delete branches that were merged"#, expected: r#"git branch --merged | xargs git branch -d"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"see what changed"#, expected: r#"git diff"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"download a file"#, expected: r#"curl -O https://example.com/file.tgz"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"unpack a tarball"#, expected: r#"tar -xzf archive.tgz"# },
+        Case { cohort: "Adversarial", group: "intent", suggest: false, directory: "intent", query: r#"check github login"#, expected: r#"gh auth status"# },
+        Case { cohort: "Adversarial", group: "cold-start", suggest: true, directory: "coldstart", query: r#"npm run sto"#, expected: r#"npm run storybook"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: true, directory: "kinda", query: r#"ktool n"#, expected: r#"ktool nextest run"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: false, directory: "kinda", query: r#"ktool"#, expected: r#"ktool nextest run"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: true, directory: "kindc", query: r#"ktool d"#, expected: r#"ktool deny check"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: false, directory: "kindc", query: r#"ktool"#, expected: r#"ktool deny check"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: true, directory: "kindout", query: r#"ktool n"#, expected: r#"ktool new thing"# },
+        Case { cohort: "Adversarial", group: "kind", suggest: false, directory: "kindout", query: r#"ktool"#, expected: r#"ktool new thing"# },
+        Case { cohort: "HeldOut", group: "strict-filter", suggest: false, directory: "heldout", query: r#"$git $status"#, expected: r#"git status"#, forbidden: .Some(r#"git stash"#) },
+        Case { cohort: "HeldOut", group: "forbidden", suggest: true, directory: "heldout", query: r#"make release"#, expected: r#"make release"#, forbidden: .Some(r#"make lint"#) },
+        Case { cohort: "HeldOut", group: "whole-token", suggest: false, directory: "heldout", query: r#"$make $release"#, expected: r#"make release"#, forbidden: .Some(r#"make lint"#) },
+    ]
+}
+
+priv fn questions() -> Vec<Question> {
+    [
+        Question { query: r#"build and insall locally"#, expected: [r#"make install"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"build and install locally"#, expected: [r#"make install"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"install smcli on this machine"#, expected: [r#"make install"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"run the tests"#, expected: [r#"make test"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"format the docs"#, expected: [r#"make docs"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"rebuild a clean release"#, expected: [r#"make fresh"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"open pi with gpt 6"#, expected: [r#"pi --model openai/gpt-6.1-sol --thinking low"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"start pi with sol"#, expected: [r#"pi --model openai/gpt-6.1-sol --thinking low"#], cohort: "reproduction", top: 4 },
+        Question { query: r#"commit and push"#, expected: [r#"git commit"#, r#"git push"#], cohort: "reproduction", top: 3 },
+        Question { query: r#"install this project"#, expected: [r#"make install"#], cohort: "tuning", top: 3 },
+        Question { query: r#"test this project"#, expected: [r#"make test"#], cohort: "tuning", top: 3 },
+        Question { query: r#"format documentation"#, expected: [r#"make docs"#], cohort: "tuning", top: 3 },
+        Question { query: r#"fresh release"#, expected: [r#"make fresh"#], cohort: "tuning", top: 3 },
+        Question { query: r#"just lint"#, expected: [r#"just lint"#], cohort: "tuning", top: 3 },
+        Question { query: r#"npm run storybook"#, expected: [r#"npm run storybook"#], cohort: "tuning", top: 3 },
+        Question { query: r#"pi"#, expected: [r#"pi"#], cohort: "tuning", top: 3 },
+        Question { query: r#"open"#, expected: [r#"open ."#], cohort: "tuning", top: 3 },
+        Question { query: r#"sto"#, expected: [r#"npm run storybook"#], cohort: "tuning", top: 0 },
+        Question { query: r#"insall"#, expected: [r#"make install"#], cohort: "tuning", top: 3 },
+        Question { query: r#"clean rebuild from scratch"#, expected: [r#"make fresh"#], cohort: "project-config", top: 3 },
+        Question { query: r#"install the release build on this machine"#, expected: [r#"make install"#], cohort: "project-config", top: 3 },
+        Question { query: r#"format every hand-written markdown doc"#, expected: [r#"make docs"#], cohort: "project-config", top: 3 },
+        Question { query: r#"install locally"#, expected: [r#"make install"#], cohort: "held-out", top: 3 },
+        Question { query: r#"run project tests"#, expected: [r#"make test"#], cohort: "held-out", top: 3 },
+        Question { query: r#"format docs"#, expected: [r#"make docs"#], cohort: "held-out", top: 3 },
+        Question { query: r#"clean release"#, expected: [r#"make fresh"#], cohort: "held-out", top: 3 },
+        Question { query: r#"just lin"#, expected: [r#"just lint"#], cohort: "held-out", top: 3 },
+        Question { query: r#"npm run sto"#, expected: [r#"npm run storybook"#], cohort: "held-out", top: 3 },
+        Question { query: r#"oc mini"#, expected: [r#"oc mini -m openai/gpt-6.1-sol"#], cohort: "held-out", top: 3 },
+        Question { query: r#"tost"#, expected: [r#"make test"#], cohort: "held-out", top: 0 },
+        Question { query: r#"gst"#, expected: [r#"gst"#], cohort: "held-out", top: 3 },
+        Question { query: r#"the and with"#, expected: [], cohort: "held-out", top: 3 },
+    ]
+}
+
+priv fn selections() -> Vec<(str, str, f64)> {
+    [
+        (r#"docker"#, r#"docker compose up -d"#, 1.0),
+        (r#"docker"#, r#"docker compose up -d"#, 2.0),
+        (r#"docker"#, r#"docker compose up -d"#, 4.0),
+        (r#"git l"#, r#"git log --oneline -20"#, 1.0),
+        (r#"git l"#, r#"git log --oneline -20"#, 3.0),
+        (r#"start containers"#, r#"docker compose up -d"#, 2.0),
+        (r#"start containers"#, r#"docker compose up -d"#, 5.0),
+    ]
+}
+
+priv fn aliases() -> Vec<Alias> {
+    [
+        Alias { typed: r#"gst"#, expanded: r#"git status"#, queries: [r#"what changed in my repo"#, r#"show working tree status"#, r#"which files are modified"#] },
+        Alias { typed: r#"gaa"#, expanded: r#"git add --all"#, queries: [r#"stage everything"#, r#"add all changes to the index"#] },
+        Alias { typed: r#"gcmsg"#, expanded: r#"git commit --message"#, queries: [r#"commit with a message"#, r#"save my staged changes as a commit"#] },
+        Alias { typed: r#"gcn!"#, expanded: r#"git commit --verbose --no-edit --amend"#, queries: [r#"amend the last commit without editing the message"#, r#"fix up previous commit"#] },
+        Alias { typed: r#"gco"#, expanded: r#"git checkout"#, queries: [r#"check out a branch"#, r#"switch to another branch the old way"#] },
+        Alias { typed: r#"gcb"#, expanded: r#"git checkout -b"#, queries: [r#"create a new branch and switch to it"#, r#"start a feature branch"#] },
+        Alias { typed: r#"gbd"#, expanded: r#"git branch --delete"#, queries: [r#"delete a local branch"#, r#"remove a merged branch"#] },
+        Alias { typed: r#"gd"#, expanded: r#"git diff"#, queries: [r#"show unstaged changes"#, r#"diff my working copy"#] },
+        Alias { typed: r#"gds"#, expanded: r#"git diff --staged"#, queries: [r#"show what is staged"#, r#"diff of staged changes before commit"#] },
+        Alias { typed: r#"gl"#, expanded: r#"git pull"#, queries: [r#"pull latest changes from remote"#, r#"update my branch from origin"#] },
+        Alias { typed: r#"gp"#, expanded: r#"git push"#, queries: [r#"push my commits"#, r#"upload commits to the remote"#] },
+        Alias { typed: r#"gpf!"#, expanded: r#"git push --force"#, queries: [r#"force push my branch"#, r#"overwrite the remote branch"#] },
+        Alias { typed: r#"glog"#, expanded: r#"git log --oneline --decorate --graph"#, queries: [r#"pretty commit graph"#, r#"show branch history as a tree"#] },
+        Alias { typed: r#"gsta"#, expanded: r#"git stash push"#, queries: [r#"stash my changes"#, r#"put uncommitted work aside"#] },
+        Alias { typed: r#"gstp"#, expanded: r#"git stash pop"#, queries: [r#"bring back stashed changes"#, r#"restore my stash"#] },
+        Alias { typed: r#"grhh"#, expanded: r#"git reset --hard"#, queries: [r#"throw away all local changes"#, r#"hard reset the repo"#] },
+        Alias { typed: r#"grbi"#, expanded: r#"git rebase --interactive"#, queries: [r#"interactive rebase"#, r#"squash and reorder commits"#] },
+        Alias { typed: r#"grbc"#, expanded: r#"git rebase --continue"#, queries: [r#"continue the rebase after fixing conflicts"#, r#"resume rebasing"#] },
+        Alias { typed: r#"gcp"#, expanded: r#"git cherry-pick"#, queries: [r#"apply a commit from another branch"#, r#"cherry pick a commit"#] },
+        Alias { typed: r#"gm"#, expanded: r#"git merge"#, queries: [r#"merge a branch into this one"#, r#"combine branches"#] },
+        Alias { typed: r#"gfa"#, expanded: r#"git fetch --all --tags --prune --jobs=10"#, queries: [r#"fetch every remote and prune deleted branches"#, r#"refresh all remotes"#] },
+        Alias { typed: r#"grv"#, expanded: r#"git remote --verbose"#, queries: [r#"list remotes with urls"#, r#"where does this repo push to"#] },
+        Alias { typed: r#"gswc"#, expanded: r#"git switch --create"#, queries: [r#"switch to a brand new branch"#, r#"create branch with switch"#] },
+        Alias { typed: r#"gbr"#, expanded: r#"git branch --remotes"#, queries: [r#"list remote branches"#, r#"what branches exist on origin"#] },
+        Alias { typed: r#"gcl"#, expanded: r#"git clone --recurse-submodules"#, queries: [r#"clone a repo with submodules"#, r#"download a repository"#] },
+        Alias { typed: r#"gclean"#, expanded: r#"git clean --interactive -d"#, queries: [r#"remove untracked files interactively"#, r#"clean up stray files in the repo"#] },
+        Alias { typed: r#"gwt"#, expanded: r#"git worktree"#, queries: [r#"manage git worktrees"#, r#"work on two branches at once"#] },
+        Alias { typed: r#"gignore"#, expanded: r#"git update-index --assume-unchanged"#, queries: [r#"stop tracking changes to a file locally"#, r#"ignore local edits to a tracked file"#] },
+        Alias { typed: r#"gbgd"#, expanded: r#"LANG=C git branch --no-color -vv | grep ": gone\]" | cut -c 3- | awk '{print $1}' | xargs git branch -d"#, queries: [r#"delete branches whose remote is gone"#, r#"prune stale local branches"#] },
+        Alias { typed: r#"gpr"#, expanded: r#"git pull --rebase"#, queries: [r#"pull and rebase on top"#, r#"update without a merge commit"#] },
+        Alias { typed: r#"gcm"#, expanded: r#"git checkout $(git_main_branch)"#, queries: [r#"go back to main"#, r#"check out the default branch"#] },
+        Alias { typed: r#"gpsup"#, expanded: r#"git push --set-upstream origin $(git_current_branch)"#, queries: [r#"push a new branch and set upstream"#, r#"publish this branch"#] },
+        Alias { typed: r#"grst"#, expanded: r#"git restore --staged"#, queries: [r#"unstage a file"#, r#"remove a file from the index"#] },
+        Alias { typed: r#"gstl"#, expanded: r#"git stash list"#, queries: [r#"list my stashes"#, r#"what have I stashed"#] },
+        Alias { typed: r#"gwip"#, expanded: r#"git add -A; git rm $(git ls-files --deleted) 2> /dev/null; git commit --no-verify --no-gpg-sign --message "--wip-- [skip ci]""#, queries: [r#"save a work in progress commit"#, r#"quick wip checkpoint"#] },
+        Alias { typed: r#"gbl"#, expanded: r#"git blame -w"#, queries: [r#"who changed this line"#, r#"blame a file"#] },
+        Alias { typed: r#"gcf"#, expanded: r#"git config --list"#, queries: [r#"show all git settings"#, r#"list git config"#] },
+        Alias { typed: r#"gra"#, expanded: r#"git remote add"#, queries: [r#"add a new remote"#, r#"connect repo to another origin"#] },
+        Alias { typed: r#"grmc"#, expanded: r#"git rm --cached"#, queries: [r#"untrack a file but keep it on disk"#, r#"remove file from git only"#] },
+        Alias { typed: r#"gma"#, expanded: r#"git merge --abort"#, queries: [r#"abort the merge"#, r#"cancel a conflicted merge"#] },
+        Alias { typed: r#"gsb"#, expanded: r#"git status --short --branch"#, queries: [r#"compact status with branch"#, r#"short status"#] },
+        Alias { typed: r#"gbs"#, expanded: r#"git bisect"#, queries: [r#"find the commit that introduced a bug"#, r#"binary search history"#] },
+        Alias { typed: r#"gpristine"#, expanded: r#"git reset --hard && git clean --force -dfx"#, queries: [r#"make the repo pristine"#, r#"nuke everything not committed"#] },
+        Alias { typed: r#"gcount"#, expanded: r#"git shortlog --summary --numbered"#, queries: [r#"count commits per author"#, r#"who contributed most"#] },
+        Alias { typed: r#"mkal"#, expanded: r#"$EDITOR $ZDOTDIR/conf.d/50-aliases.zsh && source "$ZDOTDIR/.zshrc""#, queries: [r#"create a new alias"#, r#"edit my zsh aliases"#, r#"add an alias"#] },
+        Alias { typed: r#"newsh"#, expanded: r#"source "$ZDOTDIR/.zshrc""#, queries: [r#"reload my shell config"#, r#"apply zshrc changes"#] },
+        Alias { typed: r#"zshconfig"#, expanded: r#"$EDITOR $ZDOTDIR/.zshrc"#, queries: [r#"edit zshrc"#, r#"open my shell config"#] },
+        Alias { typed: r#"ezsh"#, expanded: r#"fresh ~/.config/zsh/"#, queries: [r#"open my zsh config folder"#, r#"browse shell dotfiles"#] },
+        Alias { typed: r#"mkfu"#, expanded: r#"cd $ZDOTDIR/functions"#, queries: [r#"go to my zsh functions"#, r#"where are my shell functions"#] },
+        Alias { typed: r#"gconfig"#, expanded: r#"$EDITOR ~/.config/ghostty/config"#, queries: [r#"edit ghostty config"#, r#"change terminal settings"#] },
+        Alias { typed: r#"edconf"#, expanded: r#"$EDITOR ~/.config/"#, queries: [r#"open my config directory"#, r#"edit dotfiles"#] },
+        Alias { typed: r#"claude_config"#, expanded: r#"$EDITOR "$HOME/Library/Application Support/Claude/claude_desktop_config.json""#, queries: [r#"edit claude desktop config"#, r#"change mcp servers"#] },
+        Alias { typed: r#"getmcp"#, expanded: r#"pbcopy < "$HOME/Library/Application Support/Claude/claude_desktop_config.json" && echo "MCP config copied""#, queries: [r#"copy mcp config to clipboard"#, r#"grab claude desktop settings"#] },
+        Alias { typed: r#"cpd"#, expanded: r#"pwd | pbcopy && echo "$PWD copied to clipboard""#, queries: [r#"copy current directory path"#, r#"put cwd on the clipboard"#] },
+        Alias { typed: r#"cplc"#, expanded: r#"fc -ln -1 | sed "s/^[[:space:]]*//" | pbcopy"#, queries: [r#"copy the last command"#, r#"put previous command on clipboard"#] },
+        Alias { typed: r#"fuz"#, expanded: r#"fd --type f | fzf --preview "bat --color=always -- {}""#, queries: [r#"fuzzy find a file with preview"#, r#"search files interactively"#] },
+        Alias { typed: r#"lsbun"#, expanded: r#"ls ~/.bun/install/global/node_modules | tv --ansi"#, queries: [r#"list global bun packages"#, r#"what did I install with bun"#] },
+        Alias { typed: r#"lsal"#, expanded: r#"alias | tv"#, queries: [r#"browse my aliases"#, r#"list all aliases"#] },
+        Alias { typed: r#"lsen"#, expanded: r#"tv env"#, queries: [r#"browse environment variables"#, r#"show env vars"#] },
+        Alias { typed: r#"brewinfo"#, expanded: r#"brew leaves | xargs brew desc"#, queries: [r#"describe installed brew packages"#, r#"what formulae do I have"#] },
+        Alias { typed: r#"brewup"#, expanded: r#"/home/u/.config/scripts/brewup.ts"#, queries: [r#"update homebrew packages"#, r#"upgrade brew"#] },
+        Alias { typed: r#"aiup"#, expanded: r#"/home/u/.config/scripts/aiup.ts"#, queries: [r#"update ai coding tools"#, r#"upgrade claude and codex clis"#] },
+        Alias { typed: r#"toolup"#, expanded: r#"/home/u/.config/scripts/toolup.ts"#, queries: [r#"update my dev tools"#, r#"upgrade cli tools"#] },
+        Alias { typed: r#"cleanxcode"#, expanded: r#"/home/u/.config/scripts/xcode-clean.sh"#, queries: [r#"clean xcode derived data"#, r#"free disk space from xcode"#] },
+        Alias { typed: r#"history-stat"#, expanded: r#"history 0 | awk '{print $2}' | sort | uniq -c | sort -n -r | head"#, queries: [r#"most used commands"#, r#"history statistics"#] },
+        Alias { typed: r#"dirh"#, expanded: r#"dirs -v"#, queries: [r#"show directory stack"#, r#"recent directories"#] },
+        Alias { typed: r#"hd"#, expanded: r#"hexdump -C"#, queries: [r#"hex dump a file"#, r#"view binary bytes"#] },
+        Alias { typed: r#"oc"#, expanded: r#"opencode"#, queries: [r#"start opencode"#, r#"open the ai coding agent"#] },
+        Alias { typed: r#"lg"#, expanded: r#"lazygit"#, queries: [r#"open lazygit"#, r#"git tui"#] },
+        Alias { typed: r#"cl"#, expanded: r#"clear"#, queries: [r#"clear the screen"#, r#"wipe terminal"#] },
+        Alias { typed: r#"q"#, expanded: r#"exit"#, queries: [r#"close the shell"#, r#"quit terminal"#] },
+        Alias { typed: r#"cdi"#, expanded: r#"zi"#, queries: [r#"interactive directory jump"#, r#"fuzzy cd"#] },
+        Alias { typed: r#"xgen"#, expanded: r#"xcodegen"#, queries: [r#"generate xcode project"#, r#"regenerate xcodeproj"#] },
+        Alias { typed: r#"fl"#, expanded: r#"fastlane"#, queries: [r#"run fastlane"#, r#"ios release automation"#] },
+        Alias { typed: r#"spec"#, expanded: r#"openspec"#, queries: [r#"openspec cli"#, r#"manage spec changes"#] },
+        Alias { typed: r#"hrq"#, expanded: r#"herdr server stop"#, queries: [r#"stop the herdr server"#, r#"shut down herdr"#] },
+        Alias { typed: r#"python"#, expanded: r#"python3"#, queries: [r#"run python"#, r#"python interpreter"#] },
+    ]
+}
+
+priv fn distractors() -> Vec<str> {
+    [
+        r#"alias"#,
+        r#"alias gl 'printf log'"#,
+        r#"alias gst 'printf status'"#,
+        r#"bat src/main.rs"#,
+        r#"brew install ripgrep"#,
+        r#"brew list"#,
+        r#"brew services restart postgresql"#,
+        r#"brew update"#,
+        r#"brew upgrade"#,
+        r#"bun add zod"#,
+        r#"bun create tauri-app"#,
+        r#"bun create tui"#,
+        r#"bun install"#,
+        r#"bun run dev"#,
+        r#"cargo build --release"#,
+        r#"cargo clippy"#,
+        r#"cargo fmt"#,
+        r#"cargo run -- --help"#,
+        r#"cargo test"#,
+        r#"cat README.md"#,
+        r#"cd .."#,
+        r#"cd New\ Portfolio/"#,
+        r#"cd ~/Dev/Apps"#,
+        r#"chezmoi apply"#,
+        r#"chezmoi edit ~/.zshrc"#,
+        r#"chmod +x script.sh"#,
+        r#"claude"#,
+        r#"claude mcp list"#,
+        r#"clear"#,
+        r#"code ."#,
+        r#"codex"#,
+        r#"cp .env.example .env"#,
+        r#"curl -s https://api.github.com | jq ."#,
+        r#"date"#,
+        r#"df -h"#,
+        r#"docker build -t app ."#,
+        r#"docker compose up -d"#,
+        r#"docker logs -f web"#,
+        r#"docker ps"#,
+        r#"docker system prune -a"#,
+        r#"du -sh *"#,
+        r#"echo $PATH"#,
+        r#"env | grep API"#,
+        r#"exit"#,
+        r#"export EDITOR=nvim"#,
+        r#"eza | alias"#,
+        r#"fastlane beta"#,
+        r#"fd -e rs"#,
+        r#"find . -name "*.log" -delete"#,
+        r#"fresh notes.md"#,
+        r#"fzf"#,
+        r#"gemini"#,
+        r#"gh issue list"#,
+        r#"gh pr create"#,
+        r#"gh pr list"#,
+        r#"gh repo create"#,
+        r#"gh repo create --private"#,
+        r#"gh run watch"#,
+        r#"ghostty +new-window"#,
+        r#"git branch -a"#,
+        r#"git checkout main"#,
+        r#"git clone https://github.com/user/repo.git"#,
+        r#"git commit -m "fix typo""#,
+        r#"git diff --color"#,
+        r#"git fetch"#,
+        r#"git log --graph"#,
+        r#"git log -p src/main.rs"#,
+        r#"git pull origin main"#,
+        r#"git push origin main"#,
+        r#"git rebase main"#,
+        r#"git remote -v"#,
+        r#"git reset HEAD~1"#,
+        r#"git show HEAD"#,
+        r#"git stash"#,
+        r#"git status"#,
+        r#"git tag v1.0.0"#,
+        r#"grep -rn TODO src"#,
+        r#"gum choose a b c"#,
+        r#"head -n 20 data.csv"#,
+        r#"herdr"#,
+        r#"history | grep docker"#,
+        r#"htop"#,
+        r#"kill -9 1234"#,
+        r#"kubectl get pods"#,
+        r#"kubectl logs deploy/api"#,
+        r#"lazydocker"#,
+        r#"less log.txt"#,
+        r#"ls -la"#,
+        r#"ls ~/.config"#,
+        r#"lsof -i :3000"#,
+        r#"make build"#,
+        r#"make release"#,
+        r#"make test"#,
+        r#"man tar"#,
+        r#"mise alias add -h"#,
+        r#"mise alias ls"#,
+        r#"mise alias set vlt@ envlt"#,
+        r#"mkdir -p build"#,
+        r#"mv old.txt new.txt"#,
+        r#"npm create vite@latest"#,
+        r#"npm install"#,
+        r#"npm run build"#,
+        r#"npm run dev"#,
+        r#"npm test"#,
+        r#"nvim init.lua"#,
+        r#"oc agent create"#,
+        r#"ollama run llama3"#,
+        r#"open ."#,
+        r#"opencode"#,
+        r#"openspec list"#,
+        r#"openspec validate"#,
+        r#"pbpaste | jq ."#,
+        r#"ping google.com"#,
+        r#"pip install -r requirements.txt"#,
+        r#"pnpm install"#,
+        r#"pod install"#,
+        r#"ps aux | grep node"#,
+        r#"pwd"#,
+        r#"python3 -m venv .venv"#,
+        r#"rg "fn main""#,
+        r#"rm -rf node_modules"#,
+        r#"rm -rf ~/Library/Developer/Xcode/DerivedData"#,
+        r#"scp file.txt user@server:/tmp"#,
+        r#"skate list"#,
+        r#"smcli search docker"#,
+        r#"source .venv/bin/activate"#,
+        r#"sqlite3 history.db"#,
+        r#"ssh user@server"#,
+        r#"swift build"#,
+        r#"swift test"#,
+        r#"tail -f /var/log/system.log"#,
+        r#"tar -czf backup.tar.gz dir"#,
+        r#"tldr tar"#,
+        r#"tmux attach"#,
+        r#"tmux new -s work"#,
+        r#"top"#,
+        r#"tv alias"#,
+        r#"unzip archive.zip"#,
+        r#"uptime"#,
+        r#"uv run main.py"#,
+        r#"uv sync"#,
+        r#"vim ~/.vimrc"#,
+        r#"wget https://example.com/file.zip"#,
+        r#"which python3"#,
+        r#"whoami"#,
+        r#"xcodebuild -scheme App build"#,
+        r#"xcodegen generate"#,
+        r#"xcrun simctl list"#,
+        r#"zed ."#,
+        r#"zoxide query dev"#,
+    ]
+}

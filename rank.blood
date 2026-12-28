@@ -458,7 +458,7 @@ priv fn Board.note(mut board: Board, key: str, reason: str) {
     board.reasons.insert(key.clone(), move lines)
 }
 
-priv fn Board.scale(mut board: Board, key: str, factor: f64, reason: str) {
+fn Board.scale(mut board: Board, key: str, factor: f64, reason: str) {
     if board.scores.lookup(key.clone()) is .Some(score) {
         board.scores.insert(key.clone(), score * factor)
         board.note(key, reason)

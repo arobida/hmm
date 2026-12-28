@@ -186,6 +186,23 @@ Bash needs the most care: it has three hook modes (bash-preexec, PS0 and the DEB
 | 3.3 Incremental sync, `reindex`, `indexes --prune`, `health` | A new command is found by search without a full reindex |
 | 3.4 Keyword fallback when no model is available | Search still works and says why |
 
+#### Phase 3 results so far
+
+- `search`, `reindex`, `indexes` and `health` work. The result sets match smcli on 10 filter-only queries.
+- Benchmark from `ranking.rs`, as MRR / top 1 / top 3:
+
+  | Cohort | Fused | Dense only | Sparse only | smcli mark |
+  |---|---|---|---|---|
+  | reproduction | .883 / .80 / 1 | .950 / .90 / 1 | .875 / .80 / .90 | .875 / .80 / .90 |
+  | tuning | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | .833 / .80 / .90 |
+  | project-config | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 | 1 / 1 / 1 |
+  | held-out, run once | .926 / .889 / 1 | 1 / 1 / 1 | .926 / .889 / 1 | .815 / .778 / .889 |
+  | adversarial | .842 / .80 / .90 | .950 / .95 / .95 | .725 / .70 / .75 | none |
+
+- **Missed:** one held-out check. `git stash` and `make lint` reach rank 2 for a query where they must not appear near the top. It was not tuned away.
+- **Missed:** speed. A cached query takes about 110 ms on the real history (smcli without its service: 45 ms at 10,000 rows, keywords only). The database query is 10 ms of that.
+- The sparse model never beats the dense model alone here, and it adds 15 to 35 ms. See decision D5.
+
 ### Phase 4: natural-language completion
 
 Extends the current `@@` feature.
@@ -251,6 +268,7 @@ Inline app on the phase 5 picker and `theme`, with more rows than the picker. Vi
 | D2 | How does content search work without `fff`? | Decided: call `rg` when it is installed, else scan with `walk` | Done |
 | D3 | Is an approximate vector index needed? | Decided: no, use the `themble` method | Done |
 | D4 | Does workflow scheduling use the OS scheduler or an `hmm` process? | OS scheduler | Before 7.5 |
+| D5 | Keep the sparse model of the `themble` method? It lowers the benchmark scores for shell history and adds 15 to 35 ms. | Keep it, because the user chose the `themble` method | The user decides |
 
 ## Left out on purpose
 

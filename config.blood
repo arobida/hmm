@@ -65,6 +65,22 @@ pub fn database_path() -> str needs { std.sys.Env } fails { ConfigError } {
     }
 }
 
+/// Vector caches. They can be rebuilt at any time.
+pub fn cache_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    xdg_dir("XDG_CACHE_HOME", ".cache")?
+}
+
+/// The dense model: the config's `potionPath`, else the installed one, else one next to the binary.
+pub fn dense_model_dir(config: Config, binary: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    if config.potion_path is .Some(path) && !path.is_empty() {
+        return if path.starts_with("~/") { std.path.join(home_dir()?, path[2..path.len()].clone()) } else { path.clone() }
+    }
+    let folder = std.path.parent(binary) catch { NotFound => "." }
+    let above = std.path.parent(folder) catch { NotFound => "." }
+    let shared = std.path.join(above, "share/hmm/blink-shell")
+    if std.sys.Fs.exists(shared)? { shared } else { std.path.join(folder, "models/blink-shell") }
+}
+
 /// A missing file gives the defaults.
 pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
     let text = std.sys.Fs.read_text(path) catch {

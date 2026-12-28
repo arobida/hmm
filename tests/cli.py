@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BINARY = None
 # Built in two parts so that secret scanners do not flag this file.
 TOKEN = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789"
+MODEL = Path(os.environ.get("HMM_BENCH_MODEL", Path.home() / "Dev/Apps/smcli/Models/blink-shell"))
 
 
 class Home:
@@ -218,10 +219,73 @@ class Cli(unittest.TestCase):
         self.assertEqual(db.execute("pragma integrity_check").fetchone(), ("ok",))
         db.close()
 
+    def search(self, *args):
+        home = self.home
+        done = subprocess.run([BINARY, "search", *args], capture_output=True, env=home.env, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn(b"blood failure", done.stderr)
+        return done.stdout.decode(), done.stderr.decode()
+
+    def test_search_without_a_model(self):
+        home = self.home
+        self.assertEqual(self.search("docker"), ("No matching commands.\n", ""))
+        self.assertEqual(self.search("--json"), ("[]\n", ""))
+        home.configure(potionPath=str(home.dir / "none"))
+        home.record("docker ps", directory="/tmp")
+        home.record('printf "\x1b[2J" docker', exit_code="3", start="1700000001.000")
+        home.record("hmm search docker", start="1700000002.000")
+        out, err = self.search("docker")
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertIn("keyword matches only", err)
+        self.assertIn("docker ps", out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("hmm search", out)
+        hits = json.loads(self.search("docker", "--json", "--command", "docker")[0])
+        self.assertEqual([h["command"] for h in hits], ["docker ps"])
+        self.assertEqual(hits[0]["lastRun"], "2023-11-14T22:13:20Z")
+        self.assertEqual((hits[0]["runs"], hits[0]["source"], hits[0]["lastDirectory"]), (1, "captured", "/tmp"))
+        self.assertEqual(json.loads(self.search("--json", "--since", "1h")[0]), [])
+        self.assertEqual(len(json.loads(self.search("--json", "--before", "2023-11-15")[0])), 2)
+        self.assertEqual((home.dir / ".cache" / "hmm").stat().st_mode & 0o777, 0o700)
+        home.run("search", "--since", "soon", code=1)
+        home.run("search", "--limit", "0", code=2)
+        self.assertEqual(json.loads(home.run("indexes", "--json")), [])
+        health = subprocess.run([BINARY, "health", "--json"], capture_output=True, env=home.env, timeout=20)
+        self.assertEqual(health.returncode, 1)
+        self.assertEqual({c["name"]: c["ok"] for c in json.loads(health.stdout)}["database"], True)
+
+    @unittest.skipUnless(MODEL.is_dir(), "no dense model on this machine")
+    def test_cache_follows_the_history(self):
+        home = self.home
+        home.configure(potionPath=str(MODEL), secretsFilter=False)
+        home.record("docker compose up -d")
+        home.record("ls -la", start="1700000001.000")
+        out, err = self.search("start the containers")
+        self.assertEqual(err, "")
+        self.assertIn("docker compose up -d", out)
+        cache = home.dir / ".cache" / "hmm"
+        rows = lambda: [int.from_bytes(p.read_bytes()[16:24], "little") for p in cache.glob("dense-*.vec")]
+        self.assertEqual(rows(), [2])
+        home.record(f"echo {TOKEN}", start="1700000002.000")
+        self.search("echo")
+        self.assertEqual(rows(), [3])
+        size = sum(p.stat().st_size for p in cache.iterdir())
+        home.configure(potionPath=str(MODEL))
+        home.run("prune")
+        self.assertEqual(rows(), [2])
+        self.assertLess(sum(p.stat().st_size for p in cache.iterdir()), size)
+        (cache / "dense-1.vec").write_bytes((next(cache.glob("dense-*.vec"))).read_bytes())
+        (cache / "dense-2.vec").write_bytes(b"not written by hmm")
+        (cache / "notes.txt").write_text("keep")
+        listed = json.loads(home.run("indexes", "--prune", "--json"))
+        self.assertEqual(sorted(e["removed"] for e in listed), [False, True])
+        self.assertEqual(len(list(cache.iterdir())), 3)
+        self.assertEqual(home.run("reindex"), "reindexed 2 commands\n")
+
     def test_help_version_and_usage(self):
         home = self.home
         self.assertIn("hmm COMMAND", home.run("help"))
-        for command in ("record", "shell-init", "history", "import", "prune"):
+        for command in ("record", "shell-init", "history", "import", "prune", "search", "reindex", "indexes", "health"):
             self.assertIn(f"usage: hmm {command}", home.run(command, "--help"))
         self.assertEqual(home.run("--version"), "hmm 0.1.0\n")
         for args in ((), ("context", "x"), ("history", "--limit", "x"), ("shell-init", "sh"), ("record",), ("prune", "-n")):

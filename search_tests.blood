@@ -1,0 +1,129 @@
+namespace hmm
+
+priv const T: f64 = 1800000000.0
+
+priv fn seed(mut db: bsqlite.Database, rows: [(str, str, f64, i64)]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n: u64 = 0
+    for row in rows {
+        let (command, directory, age, exit) = row
+        n += 1
+        let _ = insert_command(mut db, Command {
+            uuid: "u$n",
+            session: Session { id: "s", user: "u", host: "h", shell: "zsh" },
+            started_at: T - age,
+            directory: directory.clone(),
+            command: command.clone(),
+            exit_code: exit,
+        })?
+    }
+}
+
+/// An empty folder of this name.
+priv fn test_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "hmm-search-test-$name")
+    if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn history(dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let db = open_store("$dir/h.db")?
+    errdefer bsqlite.Database.close(move db)
+    seed(mut db, [
+        ("docker compose up -d", "/app", 100.0, 0),
+        ("git reset --soft HEAD~1", "/app/sub", 200.0, 0),
+        ("git commit --amend", "/other", 90000.0, 1),
+        ("git commit --amend", "/other", 80000.0, 0),
+        ("hmm search docker", "/app", 10.0, 0),
+        ("smcli search docker", "/app", 10.0, 0),
+    ])?
+    db
+}
+
+priv fn found(mut db: bsqlite.Database, dir: str, query: str, filter: SearchFilter) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let out: Vec<str> = []
+    for hit in search(mut db, SearchRequest { query: query.clone(), filter: filter.clone(), directory: "/app", now: T, user: "u" }, Engine.keywords_only(dir))? {
+        out.push(hit.command.clone())
+    }
+    std.text.join(out, ";")
+}
+
+test "keyword search finds text, applies exact filters and hides hmm and smcli" {
+    provide { std.sys.Host } {
+        let dir = test_dir("filters")?
+        let db = history(dir)?
+        defer bsqlite.Database.close(move db)
+        assert found(mut db, dir, "", SearchFilter {})? == "docker compose up -d;git reset --soft HEAD~1;git commit --amend"
+        assert found(mut db, dir, "docker", SearchFilter {})? == "docker compose up -d"
+        assert found(mut db, dir, "set --so", SearchFilter {})? == "git reset --soft HEAD~1"
+        assert found(mut db, dir, "", SearchFilter { program: .Some("git"), subcommand: .Some("commit") })? == "git commit --amend"
+        assert found(mut db, dir, "", SearchFilter { flag: .Some("--soft") })? == "git reset --soft HEAD~1"
+        assert found(mut db, dir, "", SearchFilter { min_runs: .Some(2) })? == "git commit --amend"
+        assert found(mut db, dir, "", SearchFilter { directory: .Some("/app/") })? == "docker compose up -d;git reset --soft HEAD~1"
+        assert found(mut db, dir, "", SearchFilter { since: .Some(T - 150.0) })? == "docker compose up -d"
+        assert found(mut db, dir, "git", SearchFilter { before: .Some(T - 150.0), since: .Some(T - 300.0) })? == "git reset --soft HEAD~1"
+        assert found(mut db, dir, "", SearchFilter { author: .Some("x' or 1=1 --") })? == ""
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "prune leaves no cached row of a removed command" {
+    provide { std.sys.Host } {
+        let dir = test_dir("scrub")?
+        let db = history(dir)?
+        defer bsqlite.Database.close(move db)
+        let texts = history_texts(mut db)?
+        assert texts.len() == 3
+        let cache = Cache.open(dir, "7", false, texts.view_of())
+        for i in 0..texts.len() { cache.put_dense(i, [1.0, 2.0]) }
+        cache.save()?
+        // Not hmm's: left alone.
+        std.sys.Fs.write("$dir/dense-8.vec", std.bytes.of_str("not ours"))?
+        let _ = db.exec("delete from commands where command like 'docker%'")?
+        scrub_caches(mut db, dir)?
+        let raw = std.sys.Fs.read("$dir/dense-7.vec")?
+        assert std.bytes.load_u64_le(raw.view_of(), 16) == 2
+        // 32 bytes of header, then a key and two floats for each row.
+        assert raw.len() == 32 + 2 * 16
+        assert cache_files(dir)?.len() == 1
+        assert std.sys.Fs.exists("$dir/dense-8.vec")?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "times" {
+    assert parse_time("30m", T) == .Some(T - 1800.0)
+    assert parse_time("2w", T) == .Some(T - 1209600.0)
+    assert parse_time("1970-01-02", T) == .Some(86400.0)
+    assert parse_time("1970-01-01T01:00:00", T) == .Some(3600.0)
+    assert parse_time("1970-01-01T01:00:00+01:00", T) == .Some(0.0)
+    for bad in ["0d", "xd", "2026-02-30", "yesterday", "", "é026-01-01"] {
+        assert parse_time(bad, T).is_none()
+    }
+}
+
+test "words, typos and literal queries" {
+    assert std.text.join(search_words("xcodebuild -scheme FooBarTests"), " ") == "xcodebuild scheme foo bar tests"
+    assert one_edit("insall", "install")
+    assert one_edit("isntall", "install")
+    assert !one_edit("install", "install")
+    assert !one_edit("in", "install")
+    assert correct_typos("insall it", ["make install"]) == "install it"
+    let keys = ["git stash", "make test"]
+    assert is_literal("git stash", keys)
+    assert is_literal("--amend", keys)
+    assert !is_literal("make it faster", keys)
+    assert !is_literal("find large files", keys)
+}
+
+test "the embedded text is the command and intent, cut at 1,500 characters" {
+    assert command_text("ls", .Some("list\nfiles")) == "ls\nlist files"
+    let long = std.text.join(Vec.filled<str>(1600, "é"), "")
+    assert command_text(long, .None).len() == 3000
+}
+
+test "text output escapes control characters" {
+    let text = search_text([SearchHit { command: "a\u{1b}[2J", runs: 1, source: "captured", flags: [], frecency: 0.0, successes: 1, runs_here: 0, runs_project: 0, last_directory: .Some("/x\u{7}") }])
+    assert !text.contains("\u{1b}") && !text.contains("\u{7}")
+    assert search_text([]) == "No matching commands.\n"
+}

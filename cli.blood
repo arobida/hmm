@@ -14,6 +14,22 @@ pub enum Action {
     Prune { dry_run: bool },
     Suggest { prefix: str, dir: Option<str>, limit: u64, json: bool },
     Context { dir: Option<str>, json: bool },
+    Search {
+        query: str,
+        program: Option<str>,
+        subcommand: Option<str>,
+        since: Option<str>,
+        before: Option<str>,
+        min_runs: Option<u64>,
+        author: Option<str>,
+        dir: Option<str>,
+        flag: Option<str>,
+        limit: u64,
+        json: bool,
+    },
+    Reindex { download: bool },
+    Indexes { prune: bool, json: bool },
+    Health { json: bool },
 }
 
 @derive(std.Show, std.Eq)
@@ -30,13 +46,17 @@ pub fn help_text(topic: str) -> str {
         "import" => "usage: hmm import smcli [PATH]\n       hmm import atuin [--replace] [PATH]\n       hmm import jsonl PATH\n\nAdds commands from another history. --replace removes the existing history first.\n",
         "prune" => "usage: hmm prune [--dry-run]\n\nRemoves stored commands that the current filter refuses. --dry-run only lists them.\n",
         "suggest" => "usage: hmm suggest [PREFIX...] [--dir PATH] [--limit N] [--json]\n\nLists commands to run next in the directory. HMM_RANKING_OFF=a,b switches signals off.\n",
+        "search" => "usage: hmm search [QUERY...] [--command NAME] [--subcommand NAME] [--since TIME]\n       [--before TIME] [--min-runs N] [--author NAME] [--dir PATH] [--flag FLAG]\n       [--limit N] [--json]\n\nSearches the history by words and meaning. Without a query, lists the newest commands\nthat pass the filters. TIME is 30m, 12h, 7d, 2w, YYYY-MM-DD or ISO 8601.\n",
+        "reindex" => "usage: hmm reindex [--download]\n\nRebuilds the search cache. --download also fetches the sparse model minishlab/shimmer\nfrom huggingface.co.\n",
+        "indexes" => "usage: hmm indexes [--prune] [--json]\n\nLists the search caches. --prune deletes those of other models.\n",
+        "health" => "usage: hmm health [--json]\n\nChecks the paths, config, database, models and cache.\n",
         "context" => "usage: hmm context [--dir PATH] [--json]\n\nShows the repository and projects of the directory.\n",
-        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
+        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  search      search the history\n  reindex     rebuild the search cache\n  indexes     list or remove search caches\n  health      check the installation\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
     }
 }
 
 priv fn is_topic(name: str) -> bool {
-    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context"
+    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context" || name == "search" || name == "reindex" || name == "indexes" || name == "health"
 }
 
 priv fn usage(message: str) -> Action fails { UsageError } {
@@ -92,6 +112,29 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
         "import" => parse_import(rest)?,
         "suggest" => parse_suggest(rest)?,
         "context" => parse_context(rest)?,
+        "search" => parse_search(rest)?,
+        "reindex" => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--download") {
+                return usage("usage: hmm reindex [--download]")?
+            }
+            Action.Reindex { download: !rest.is_empty() }
+        },
+        "indexes" => {
+            let prune = false
+            let json = false
+            for word in rest {
+                if word == "--prune" { prune = true } else if word == "--json" { json = true } else {
+                    return usage("usage: hmm indexes [--prune] [--json]")?
+                }
+            }
+            Action.Indexes { prune, json }
+        },
+        "health" => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--json") {
+                return usage("usage: hmm health [--json]")?
+            }
+            Action.Health { json: !rest.is_empty() }
+        },
         _ => {
             if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--dry-run") {
                 return usage("usage: hmm prune [--dry-run]")?
@@ -172,6 +215,71 @@ priv fn parse_context(rest: Vec<str>) -> Action fails { UsageError } {
         i += 1
     }
     Action.Context { dir: move dir, json: json }
+}
+
+priv fn positive(value: str, option: str) -> u64 fails { UsageError } {
+    let n = std.num.parse_u64(value) catch { std.Malformed {} | std.Overflow {} => 0 }
+    if n == 0 {
+        fail UsageError.Usage { message: "$option requires a positive number" }
+    }
+    n
+}
+
+priv fn parse_search(rest: Vec<str>) -> Action fails { UsageError } {
+    let words: Vec<str> = []
+    let program: Option<str> = .None
+    let subcommand: Option<str> = .None
+    let since: Option<str> = .None
+    let before: Option<str> = .None
+    let min_runs: Option<u64> = .None
+    let author: Option<str> = .None
+    let dir: Option<str> = .None
+    let flag: Option<str> = .None
+    let limit: u64 = 10
+    let json = false
+    let options = true
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        i += 1
+        if !options || word.len() < 2 || !word.starts_with("-") {
+            words.push(move word)
+            continue
+        }
+        if word == "--" {
+            options = false
+            continue
+        }
+        if word == "--json" {
+            json = true
+            continue
+        }
+        // Every other option takes a value, as `--name value` or `--name=value`.
+        let name = word.clone()
+        let value: Option<str> = .None
+        if word.starts_with("--") && word.contains("=") {
+            let at = word.split("=")[0].len()
+            name = word[0..at].clone()
+            value = .Some(word[at + 1..word.len()].clone())
+        } else if i < rest.len() {
+            value = .Some(rest[i].clone())
+            i += 1
+        }
+        let .Some(value) = value else { return usage("$name needs a value")? }
+        match name {
+            "--command" => program = .Some(move value),
+            "--subcommand" => subcommand = .Some(move value),
+            "--since" => since = .Some(move value),
+            "--before" => before = .Some(move value),
+            "--min-runs" => min_runs = .Some(positive(value, "--min-runs")?),
+            "--author" => author = .Some(move value),
+            "--dir" => dir = .Some(absolute_dir(value)?),
+            "--flag" => flag = .Some(move value),
+            "--limit" | "-n" => limit = positive(value, "--limit")?,
+            _ => return usage("unknown option; see 'hmm search --help'")?,
+        }
+    }
+    Action.Search { query: std.text.join(words, " "), program, subcommand, since, before, min_runs, author, dir, flag, limit, json }
 }
 
 priv fn absolute_dir(path: str) -> str fails { UsageError } {
