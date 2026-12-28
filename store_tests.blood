@@ -1,0 +1,149 @@
+namespace hmm
+
+priv fn sample(uuid: str, at: f64, directory: str, command: str, exit_code: i64) -> Command {
+    Command {
+        uuid: uuid.clone(),
+        session: Session { id: "s1", user: "u", host: "h", shell: "zsh" },
+        started_at: at,
+        directory: directory.clone(),
+        command: command.clone(),
+        exit_code: exit_code,
+    }
+}
+
+priv fn uuids(mut db: bsqlite.Database, f: Filter) -> str needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = query_commands(mut db, f)?
+    let out = ""
+    for c in rows {
+        out.push(c.uuid)
+    }
+    out
+}
+
+priv fn write_and_close(path: str, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "creates the folder and database, then reopens with the data" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        write_and_close("/data/new/h.db", "insert into sessions values ('s1', 'u', 'h', 'zsh')")?
+        write_and_close("/data/new/h.db", "insert into commands (uuid, session, started_at, directory, command, exit_code) values ('a', 's1', 1.0, '/x', 'ls', 0)")?
+        let again = open_store("/data/new/h.db")?
+        defer bsqlite.Database.close(move again)
+        assert uuids(mut again, Filter {})? == "a"
+    }
+}
+
+test "migration runs once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate({ tx => migrate(mut tx)? })?
+        assert schema_version(mut db)? == 1
+        let rows = db.query("select count(*) from sqlite_schema")?
+        assert int_at(rows, 0, 0)? == 5
+    }
+}
+
+test "refuses a newer database" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        write_and_close("/data/h.db", "pragma user_version = 2")?
+        let opened = open_store("/data/h.db") catch {
+            StoreError.NewerVersion { found, supported } => {
+                assert found == 2
+                assert supported == 1
+                return
+            },
+            _ => ?,
+        }
+        bsqlite.Database.close(move opened)
+        assert false
+    }
+}
+
+test "duplicate uuid changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert insert_command(mut db, sample("a", 1.0, "/x", "ls", 0))?
+        let other = sample("a", 2.0, "/y", "pwd", 1)
+        other.session.id = "s2"
+        assert !insert_command(mut db, other)?
+        let rows = query_commands(mut db, Filter {})?
+        assert rows.len() == 1
+        assert rows[0].command == "ls"
+        let sessions = db.query("select count(*) from sessions")?
+        assert int_at(sessions, 0, 0)? == 1
+    }
+}
+
+test "filters" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert insert_command(mut db, sample("a", 1.0, "/x", "git status", 0))?
+        assert insert_command(mut db, sample("b", 3.0, "/y", "git push", 1))?
+        assert insert_command(mut db, sample("c", 2.0, "/x", "ls git", 0))?
+        assert uuids(mut db, Filter {})? == "bca"
+        assert uuids(mut db, Filter { directory: .Some("/x") })? == "ca"
+        assert uuids(mut db, Filter { exit_code: .Some(1) })? == "b"
+        assert uuids(mut db, Filter { since: .Some(2.0) })? == "bc"
+        assert uuids(mut db, Filter { before: .Some(2.0) })? == "a"
+        assert uuids(mut db, Filter { prefix: .Some("git") })? == "ba"
+        assert uuids(mut db, Filter { limit: .Some(2) })? == "bc"
+        assert uuids(mut db, Filter { directory: .Some("/x"), prefix: .Some("git"), limit: .Some(5) })? == "a"
+        assert uuids(mut db, Filter { directory: .Some("/x' or '1'='1") })? == ""
+    }
+}
+
+test "all columns and awkward text survive" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        let text = "echo \"a\" 'b'; drop table commands;\n\tprintf 'héllo 日本'"
+        let c = sample("a", 1.5, "/x", text, -1)
+        c.duration_ms = .Some(7)
+        c.author = .Some("me")
+        c.intent = .Some("why")
+        c.flags = .Some("f")
+        c.pipestatus = .Some("0 1")
+        c.expanded_command = .Some(text.clone())
+        assert insert_command(mut db, c)?
+        let rows = query_commands(mut db, Filter { prefix: .Some("echo \"a\" '") })?
+        assert rows.len() == 1
+        let r = rows.get_cloned(0) ?? sample("none", 0.0, "", "", 0)
+        assert r.command == text
+        assert r.expanded_command == .Some(text.clone())
+        assert r.started_at == 1.5
+        assert r.duration_ms == .Some(7)
+        assert r.author == .Some("me")
+        assert r.intent == .Some("why")
+        assert r.flags == .Some("f")
+        assert r.pipestatus == .Some("0 1")
+        assert r.exit_code == -1
+        assert r.session.shell == "zsh"
+    }
+}
+
+test "deleted rows are excluded" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert insert_command(mut db, sample("a", 1.0, "/x", "ls", 0))?
+        assert insert_command(mut db, sample("b", 2.0, "/x", "ls", 0))?
+        let _ = db.exec("update commands set deleted_at = 3.0 where uuid = 'b'")?
+        assert uuids(mut db, Filter {})? == "a"
+    }
+}
+
+test "a row without a uuid is readable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("insert into sessions values ('s', 'u', 'h', 'zsh')")?
+        let _ = db.exec("insert into commands (session, started_at, directory, command, exit_code) values ('s', 1.0, '/', 'ls', 0)")?
+        assert query_commands(mut db, Filter {})?[0].uuid == ""
+    }
+}

@@ -1,0 +1,356 @@
+namespace hmm
+
+priv const SMCLI_VERSION: i64 = 9
+
+@derive(std.Show, std.Eq)
+pub enum ImportError {
+    SourceNotFound,
+    NotAtuin,
+    UnsupportedVersion { found: i64, supported: i64 },
+    /// `line` is the file line for JSONL, the record number for a JSON array.
+    BadRecord { line: u64, reason: str },
+}
+
+/// `read` counts source commands; `skipped` were filtered or already stored.
+@derive(Copy, std.Show, std.Eq)
+pub struct Imported {
+    pub read: u64
+    pub added: u64
+    pub skipped: u64
+    /// Rows of an smcli source that the filter refused, so they were never written.
+    pub pruned: u64 = 0
+}
+
+priv fn imported(read: u64, added: u64) -> Imported {
+    Imported { read: read, added: added, skipped: read - added }
+}
+
+priv fn open_source(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, ImportError, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        fail ImportError.SourceNotFound
+    }
+    // Never open_rw: it checkpoints the source and removes its -wal file.
+    bsqlite.Database.open(path)?
+}
+
+priv fn stored(mut db: bsqlite.Database, uuid: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("select 1 from commands where uuid = ?", [bsqlite.OwnedVal.text(uuid)])?.is_empty()
+}
+
+priv fn add_session(mut db: bsqlite.Database, id: str, user: str, host: str, shell: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "insert into sessions (id, user, host, shell) values (?, ?, ?, ?) on conflict(id) do nothing",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(user), bsqlite.OwnedVal.text(host), bsqlite.OwnedVal.text(shell)],
+    )?
+}
+
+/// Imports an smcli database. `keep(command, directory)` is the capture filter, checked for the
+/// expansion too: old smcli rows can predate its filter, and a refused row is never written.
+pub fn import_smcli(mut db: bsqlite.Database, source: str, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, StoreError, ImportError, std.sys.IoError } {
+    let from = open_source(source)?
+    defer bsqlite.Database.close(move from)
+    let found = int_at(from.query("pragma user_version")?, 0, 0)?
+    if found != SMCLI_VERSION {
+        fail ImportError.UnsupportedVersion { found: found, supported: SMCLI_VERSION }
+    }
+    // Commands first: a session added between the two reads is then still included.
+    let commands = from.query("select id, uuid, session, started_at, duration_ms, directory, command, exit_code, deleted_at, author, intent, flags, pipestatus, expanded_command from commands order by id")?
+    let sessions = from.query("select id, user, host, shell from sessions")?
+    db.transaction_immediate({ tx => copy_rows(mut tx, commands, sessions, keep)? })?
+}
+
+priv fn copy_rows(mut db: bsqlite.Database, commands: bsqlite.RowSet, sessions: bsqlite.RowSet, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    for r in 0..sessions.len() {
+        add_session(mut db, text_at(sessions, r, 0)?, text_at(sessions, r, 1)?, text_at(sessions, r, 2)?, text_at(sessions, r, 3)?)?
+    }
+    let added: u64 = 0
+    let pruned: u64 = 0
+    for r in 0..commands.len() {
+        let uuid = if opt_text_at(commands, r, 1)? is .Some(u) { u } else { derived_uuid(commands, r)? }
+        if stored(mut db, uuid)? {
+            // A row deleted in smcli since the last import stays deleted here.
+            if cell_at(commands, r, 8)? is .Real(at) {
+                let _ = db.exec_params("update commands set deleted_at = ? where uuid = ? and deleted_at is null", [bsqlite.OwnedVal.Real(at), bsqlite.OwnedVal.text(uuid)])?
+            }
+            continue
+        }
+        let directory = text_at(commands, r, 5)?
+        let kept = keep(text_at(commands, r, 6)?, directory)
+        if kept && opt_text_at(commands, r, 13)? is .Some(e) {
+            kept = keep(e, directory)
+        }
+        if !kept {
+            pruned += 1
+            continue
+        }
+        let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(uuid)]
+        for column in 2..14 {
+            values.push(cell_at(commands, r, column)?)
+        }
+        let _ = db.exec_params(
+            "insert into commands (uuid, session, started_at, duration_ms, directory, command, exit_code, deleted_at, author, intent, flags, pipestatus, expanded_command) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            values,
+        )?
+        added += 1
+    }
+    Imported { read: commands.len(), added: added, skipped: commands.len() - added - pruned, pruned: pruned }
+}
+
+priv fn cell_at(rows: bsqlite.RowSet, row: u64, column: u64) -> bsqlite.OwnedVal fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    v.to_owned()
+}
+
+/// Stable id for a row without a uuid: its smcli row id and content.
+priv fn derived_uuid(rows: bsqlite.RowSet, r: u64) -> str fails { StoreError } {
+    let key = "${int_at(rows, r, 0)?}\0${text_at(rows, r, 2)?}\0${real_at(rows, r, 3)?}\0${text_at(rows, r, 5)?}\0${text_at(rows, r, 6)?}\0${int_at(rows, r, 7)?}"
+    let digest = std.hash.blake3(std.bytes.of_str(key))
+    let out = "smcli-"
+    for i in 0..16 {
+        out.push(".${digest[i]}")
+    }
+    out
+}
+
+/// Imports Atuin uuids and deletions. `replace` removes the existing history in the same
+/// transaction. `keep(command, directory)` is the capture filter; a rejected row still
+/// applies its deletion.
+pub fn import_atuin(mut db: bsqlite.Database, source: str, replace: bool, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, StoreError, ImportError, std.sys.IoError } {
+    let from = open_source(source)?
+    defer bsqlite.Database.close(move from)
+    let info = from.query("pragma table_info(history)")?
+    let columns: Vec<str> = []
+    for r in 0..info.len() {
+        columns.push(text_at(info, r, 1)?)
+    }
+    for name in ["id", "timestamp", "duration", "exit", "command", "cwd", "session", "hostname"] {
+        if !columns.contains(name) {
+            fail ImportError.NotAtuin
+        }
+    }
+    let sql = "select id, timestamp, duration, exit, command, cwd, session, hostname"
+    for name in ["deleted_at", "shell", "author", "intent"] {
+        sql.push(", ")
+        sql.push(if columns.contains(name) { name } else { "null" })
+    }
+    sql.push(" from history order by timestamp")
+    let rows = from.query(sql)?
+    let done = db.transaction_immediate({ tx => atuin_rows(mut tx, rows, replace, keep)? })?
+    if replace {
+        // As smcli: erase the removed history from the file, not only from the tables.
+        let _ = db.exec("vacuum")?
+        let _ = db.exec("pragma wal_checkpoint(truncate)")?
+    }
+    done
+}
+
+priv fn atuin_rows(mut db: bsqlite.Database, rows: bsqlite.RowSet, replace: bool, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    if replace {
+        let _ = db.exec("delete from commands")?
+        let _ = db.exec("delete from sessions")?
+    }
+    let added: u64 = 0
+    for r in 0..rows.len() {
+        let id = text_at(rows, r, 0)?
+        let command = text_at(rows, r, 4)?
+        let cwd = text_at(rows, r, 5)?
+        let deleted = if opt_int_at(rows, r, 8)? is .Some(n) { bsqlite.OwnedVal.Real(n.to_f64() / 1000000000.0) } else { bsqlite.OwnedVal.Null }
+        let kept = keep(command, cwd)
+        if stored(mut db, id)? {
+            // smcli copies the source's state, so an undeleted row comes back. A filtered row only deletes.
+            if kept || !(deleted is .Null) {
+                let _ = db.exec_params("update commands set deleted_at = ? where uuid = ?", [deleted, bsqlite.OwnedVal.text(id)])?
+            }
+            continue
+        }
+        if !kept {
+            continue
+        }
+        let hostname = text_at(rows, r, 7)?
+        let parts = hostname.split(":")
+        let user = if parts.len() > 1 { hostname.replace("${parts[0]}:", "") } else { "unknown" }
+        let session = "atuin-${text_at(rows, r, 6)?}"
+        let named = opt_text_at(rows, r, 9)? ?? ""
+        add_session(mut db, session, user, parts[0], if named.is_empty() { "unknown" } else { named })?
+        let duration = int_at(rows, r, 2)?
+        let _ = db.exec_params(
+            "insert into commands (session, started_at, duration_ms, directory, command, exit_code, uuid, deleted_at, author, intent, flags) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(session),
+                bsqlite.OwnedVal.Real(int_at(rows, r, 1)?.to_f64() / 1000000000.0),
+                if duration < 0 { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.Int(duration / 1000000) },
+                bsqlite.OwnedVal.text(cwd),
+                bsqlite.OwnedVal.text(command),
+                bsqlite.OwnedVal.Int(int_at(rows, r, 3)?),
+                bsqlite.OwnedVal.text(id),
+                deleted,
+                text_or_null(opt_text_at(rows, r, 10)?),
+                text_or_null(opt_text_at(rows, r, 11)?),
+                bsqlite.OwnedVal.text(std.text.join(command_flags(command), " ")),
+            ],
+        )?
+        added += 1
+    }
+    imported(rows.len(), added)
+}
+
+/// Imports smcli's JSONL export (or a JSON array). `keep` as for `import_atuin`.
+pub fn import_jsonl(mut db: bsqlite.Database, source: str, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, ImportError, std.sys.IoError, Malformed } {
+    if !std.sys.Fs.exists(source)? {
+        fail ImportError.SourceNotFound
+    }
+    let body = std.sys.Fs.read_text(source)?
+    db.transaction_immediate({ tx => jsonl_rows(mut tx, body, keep)? })?
+}
+
+priv fn jsonl_rows(mut db: bsqlite.Database, body: str, keep: (str, str) -> bool) -> Imported needs { std.sys.Fs } fails { bsqlite.Error, ImportError } {
+    let read: u64 = 0
+    let added: u64 = 0
+    if body.trim().starts_with("[") {
+        let bytes = std.bytes.of_str(body)
+        whole_value(bytes.view_of(), 1)?
+        let whole = std.json.Cursor.new(bytes.view_of())
+        while true {
+            let next = whole.next_elem() catch { std.json.Bad { .. } => fail bad(1, "invalid JSON") }
+            let .Some(record) = next else { break }
+            read += 1
+            if add_record(mut db, record, read, keep)? {
+                added += 1
+            }
+        }
+        return imported(read, added)
+    }
+    let number: u64 = 0
+    for line in body.lines() {
+        number += 1
+        if line.is_empty() {
+            continue
+        }
+        read += 1
+        let bytes = std.bytes.of_str(line)
+        whole_value(bytes.view_of(), number)?
+        if add_record(mut db, std.json.Cursor.new(bytes.view_of()), number, keep)? {
+            added += 1
+        }
+    }
+    imported(read, added)
+}
+
+priv fn bad(line: u64, reason: str) -> ImportError {
+    ImportError.BadRecord { line: line, reason: reason.clone() }
+}
+
+/// Fails unless `bytes` is one JSON value and nothing else.
+priv fn whole_value(bytes: [u8], line: u64) fails { ImportError } {
+    let check = std.json.Cursor.new(bytes)
+    check.skip_value() catch { std.json.Bad { .. } => fail bad(line, "invalid JSON") }
+    if !check.at_end() {
+        fail bad(line, "trailing characters after JSON")
+    }
+}
+
+priv fn json_str(record: std.json.Cursor, key: str) -> Option<str> {
+    record.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_int(record: std.json.Cursor, key: str) -> Option<i64> {
+    record.opt_i64(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn required(record: std.json.Cursor, key: str, line: u64) -> str fails { ImportError } {
+    let .Some(s) = json_str(record, key) else { fail bad(line, "Missing ${key} in legacy record") }
+    s
+}
+
+/// The field, or `.None` when it is absent or null.
+priv fn present(record: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    record.opt_field(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn add_record(mut db: bsqlite.Database, record: std.json.Cursor, line: u64, keep: (str, str) -> bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error, ImportError } {
+    let user = required(record, "user", line)?
+    let shell = required(record, "shell", line)?
+    let id = json_str(record, "id")
+    let given = json_str(record, "session")
+    let session = if id.is_some() && given.is_some() { given ?? "" } else { "imported-${user}-${shell}" }
+    let command = required(record, "command", line)?
+    let expanded: Option<str> = .None
+    if present(record, "expandedCommand").is_some() {
+        let .Some(text) = json_str(record, "expandedCommand") else { fail bad(line, "Invalid expanded command.") }
+        if !safe_expansion(text) || text == command {
+            fail bad(line, "Invalid expanded command.")
+        }
+        expanded = .Some(text)
+    }
+    let .Some(stamp) = import_seconds(required(record, "timestamp", line)?) else { fail bad(line, "Invalid timestamp") }
+    let directory = required(record, "directory", line)?
+    let .Some(exit_code) = json_int(record, "exitCode") else { fail bad(line, "Missing exitCode") }
+    let full = if expanded is .Some(e) { e } else { command.clone() }
+    if !keep(command, directory) || !keep(full, directory) {
+        return false
+    }
+    let host = if id.is_some() { json_str(record, "host") ?? "unknown" } else { "unknown" }
+    if id is .Some(uuid) {
+        let pipe: Vec<i64> = []
+        if present(record, "pipestatus") is .Some(found) {
+            let list = found
+            while true {
+                let next = list.next_elem() catch { std.json.Bad { .. } => fail bad(line, "Invalid pipestatus") }
+                let .Some(item) = next else { break }
+                let code = item.as_i64() catch { std.json.Bad { .. } => fail bad(line, "Invalid pipestatus") }
+                pipe.push(code)
+            }
+        }
+        let valid = (shell == "bash" || shell == "zsh" || shell == "fish") && exit_code >= 0 && exit_code <= 255 && directory.starts_with("/") && !command.is_empty() && !session.is_empty() && pipe.len() <= 256
+        let joined = ""
+        for code in pipe {
+            valid = valid && code >= 0 && code <= 255
+            joined.push(if joined.is_empty() { "${code}" } else { " ${code}" })
+        }
+        if !valid {
+            fail bad(line, "Invalid shell, directory, exit code, pipestatus, session, or empty command.")
+        }
+        add_session(mut db, session, user, host, shell)?
+        if stored(mut db, uuid)? {
+            return false
+        }
+        let _ = db.exec_params(
+            "insert into commands (session, started_at, duration_ms, directory, command, exit_code, uuid, author, intent, flags, pipestatus, expanded_command) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(session),
+                bsqlite.OwnedVal.Real(stamp),
+                int_or_null(json_int(record, "durationMs")),
+                bsqlite.OwnedVal.text(directory),
+                bsqlite.OwnedVal.text(command),
+                bsqlite.OwnedVal.Int(exit_code),
+                bsqlite.OwnedVal.text(uuid),
+                text_or_null(json_str(record, "author")),
+                text_or_null(json_str(record, "intent")),
+                bsqlite.OwnedVal.text(std.text.join(command_flags(full), " ")),
+                if pipe.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(joined) },
+                text_or_null(expanded),
+            ],
+        )?
+        return true
+    }
+    add_session(mut db, session, user, host, shell)?
+    // A record without an id has no uuid: this natural key stops a repeat import from adding it twice.
+    let found = db.query_params(
+        "select 1 from commands where session = ? and started_at = ? and command = ? and directory = ? and exit_code = ? and expanded_command is ?",
+        [bsqlite.OwnedVal.text(session), bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(command), bsqlite.OwnedVal.text(directory), bsqlite.OwnedVal.Int(exit_code), text_or_null(expanded)],
+    )?
+    if !found.is_empty() {
+        return false
+    }
+    let _ = db.exec_params(
+        "insert into commands (session, started_at, directory, command, exit_code, flags, expanded_command) values (?, ?, ?, ?, ?, ?, ?)",
+        [bsqlite.OwnedVal.text(session), bsqlite.OwnedVal.Real(stamp), bsqlite.OwnedVal.text(directory), bsqlite.OwnedVal.text(command), bsqlite.OwnedVal.Int(exit_code), bsqlite.OwnedVal.text(std.text.join(command_flags(full), " ")), text_or_null(expanded)],
+    )?
+    true
+}
+
+priv fn import_seconds(text: str) -> Option<f64> {
+    let at = std.time.parse_rfc3339(text) catch { std.Malformed { .. } => return .None }
+    let epoch = std.time.parse_rfc3339("1970-01-01T00:00:00Z") catch { std.Malformed { .. } => return .None }
+    .Some(std.time.between(epoch, at).ns.to_f64() / 1000000000.0)
+}

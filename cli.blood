@@ -1,0 +1,287 @@
+namespace hmm
+
+/// One parsed command line.
+@derive(std.Show, std.Eq)
+pub enum Action {
+    Help { topic: str },
+    Version,
+    Record { shell: str, session: str, directory: str, exit_code: str, pipestatus: str, started_at: str, ended_at: str },
+    ShellInit { shell: str },
+    History { json: bool, limit: Option<u64> },
+    ImportSmcli { path: Option<str> },
+    ImportAtuin { replace: bool, path: Option<str> },
+    ImportJsonl { path: str },
+    Prune { dry_run: bool },
+}
+
+@derive(std.Show, std.Eq)
+pub enum UsageError {
+    Usage { message: str },
+}
+
+/// The help for a command, or the overview for "".
+pub fn help_text(topic: str) -> str {
+    match topic {
+        "record" => "usage: hmm record SHELL SESSION DIRECTORY EXIT PIPESTATUS START END\n\nStores one command. The shell hooks call this. Standard input holds the alias\nexpansion or an empty line, then the command and one final newline.\n",
+        "shell-init" => "usage: hmm shell-init zsh|bash|fish\n\nPrints the hooks that record each command of that shell.\n",
+        "history" => "usage: hmm history [--json] [--limit N]\n\nLists the stored commands, newest first.\n",
+        "import" => "usage: hmm import smcli [PATH]\n       hmm import atuin [--replace] [PATH]\n       hmm import jsonl PATH\n\nAdds commands from another history. --replace removes the existing history first.\n",
+        "prune" => "usage: hmm prune [--dry-run]\n\nRemoves stored commands that the current filter refuses. --dry-run only lists them.\n",
+        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
+    }
+}
+
+priv fn is_topic(name: str) -> bool {
+    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune"
+}
+
+priv fn usage(message: str) -> Action fails { UsageError } {
+    fail UsageError.Usage { message: message.clone() }
+}
+
+/// `args` are the words after the program name.
+pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
+    let .Some(command) = args.get_cloned(0) else { return usage("no command; see 'hmm help'")? }
+    let rest = args.slice(1, args.len())
+    if command == "help" || command == "--help" {
+        let topic = rest.get_cloned(0) ?? ""
+        if rest.len() > 1 || (!topic.is_empty() && !is_topic(topic)) {
+            return usage("usage: hmm help [COMMAND]")?
+        }
+        return Action.Help { topic: move topic }
+    }
+    if command == "--version" {
+        if !rest.is_empty() {
+            return usage("usage: hmm --version")?
+        }
+        return Action.Version
+    }
+    if !is_topic(command) {
+        return usage("unknown command; see 'hmm help'")?
+    }
+    // The values of `record` are the user's data, so only a lone --help asks for help there.
+    if (command == "record" && rest.len() == 1 && rest[0] == "--help") || (command != "record" && rest.contains("--help")) {
+        return Action.Help { topic: command.clone() }
+    }
+    match command {
+        "record" => {
+            if rest.len() != 7 {
+                return usage("usage: hmm record SHELL SESSION DIRECTORY EXIT PIPESTATUS START END")?
+            }
+            Action.Record {
+                shell: rest[0].clone(),
+                session: rest[1].clone(),
+                directory: rest[2].clone(),
+                exit_code: rest[3].clone(),
+                pipestatus: rest[4].clone(),
+                started_at: rest[5].clone(),
+                ended_at: rest[6].clone(),
+            }
+        },
+        "shell-init" => {
+            if rest.len() != 1 || (rest[0] != "zsh" && rest[0] != "bash" && rest[0] != "fish") {
+                return usage("usage: hmm shell-init zsh|bash|fish")?
+            }
+            Action.ShellInit { shell: rest[0].clone() }
+        },
+        "history" => parse_history(rest)?,
+        "import" => parse_import(rest)?,
+        _ => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--dry-run") {
+                return usage("usage: hmm prune [--dry-run]")?
+            }
+            Action.Prune { dry_run: !rest.is_empty() }
+        },
+    }
+}
+
+priv fn parse_history(rest: Vec<str>) -> Action fails { UsageError } {
+    let json = false
+    let limit: Option<u64> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == "--json" {
+            json = true
+        } else if rest[i] == "--limit" && i + 1 < rest.len() {
+            i += 1
+            let n = std.num.parse_u64(rest[i]) catch {
+                std.Malformed {} | std.Overflow {} => return usage("--limit needs a whole number")?,
+            }
+            limit = .Some(n)
+        } else {
+            return usage("usage: hmm history [--json] [--limit N]")?
+        }
+        i += 1
+    }
+    Action.History { json: json, limit: limit }
+}
+
+priv fn parse_import(rest: Vec<str>) -> Action fails { UsageError } {
+    let message = "usage: hmm import smcli [PATH] | atuin [--replace] [PATH] | jsonl PATH"
+    let .Some(source) = rest.get_cloned(0) else { return usage(message)? }
+    let replace = false
+    let paths: Vec<str> = []
+    for i in 1..rest.len() {
+        if rest[i] == "--replace" && source == "atuin" {
+            replace = true
+        } else if rest[i].starts_with("-") || rest[i].is_empty() {
+            return usage(message)?
+        } else {
+            paths.push(rest[i].clone())
+        }
+    }
+    if paths.len() > 1 {
+        return usage(message)?
+    }
+    let path = paths.get_cloned(0)
+    match source {
+        "smcli" => Action.ImportSmcli { path: move path },
+        "atuin" => Action.ImportAtuin { replace: replace, path: move path },
+        "jsonl" => {
+            let .Some(p) = path else { return usage(message)? }
+            Action.ImportJsonl { path: move p }
+        },
+        _ => usage(message)?,
+    }
+}
+
+/// Replaces control characters with visible escapes, so stored text cannot drive the terminal.
+pub fn escape_controls(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if c == 10 {
+            out.push("\\n")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c < 32 || (c >= 127 && c < 160) {
+            let hex = "0123456789abcdef"
+            out.push("\\x")
+            out.push(hex[(c / 16).to_u64()..(c / 16).to_u64() + 1].clone())
+            out.push(hex[(c % 16).to_u64()..(c % 16).to_u64() + 1].clone())
+        } else {
+            out.push(text[at..at + width].clone())
+        }
+        at += width
+    }
+    out
+}
+
+/// UTC with milliseconds, as smcli writes it.
+pub fn iso_millis(epoch: f64) -> str {
+    let millis = if epoch > 0.0 { (epoch * 1000.0).to_i64() } else { 0 }
+    let zero = std.time.parse_rfc3339("1970-01-01T00:00:00Z") catch { std.Malformed {} => return "" }
+    let at = std.time.add(zero, std.time.millis(millis)) catch { std.Overflow {} => zero }
+    let fraction = millis % 1000
+    let pad = if fraction < 10 { "00" } else if fraction < 100 { "0" } else { "" }
+    let date = std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")
+    "$date.$pad${fraction}Z"
+}
+
+/// One line for each command, in the order given.
+pub fn history_text(commands: Vec<Command>) -> str {
+    let out = ""
+    for i in 0..commands.len() {
+        out.push(iso_millis(commands[i].started_at))
+        out.push("  ")
+        out.push(escape_controls(commands[i].command))
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HistoryEntry {
+    timestamp: str
+    user: str
+    host: str
+    session: str
+    shell: str
+    directory: str
+    command: str
+    exit_code: i64
+    run_count: u64
+    @std.Json(omit_empty)
+    id: Option<str> = .None
+    @std.Json(omit_empty)
+    author: Option<str> = .None
+    @std.Json(omit_empty)
+    intent: Option<str> = .None
+    @std.Json(omit_empty)
+    expanded_command: Option<str> = .None
+    @std.Json(omit_empty)
+    duration_ms: Option<i64> = .None
+    @std.Json(omit_empty)
+    pipestatus: Option<Vec<i64>> = .None
+    @std.Json(omit_empty)
+    flags: Option<Vec<str>> = .None
+}
+
+priv fn run_key(c: Command) -> str {
+    "${c.command}\0${c.expanded_command ?? "\0"}"
+}
+
+/// `commands` is the whole history, newest first; `runCount` counts the runs up to each entry.
+pub fn history_json(commands: Vec<Command>, limit: Option<u64>) -> str {
+    let runs: Map<str, u64> = Map.new()
+    for i in 0..commands.len() {
+        let key = run_key(commands[i])
+        let seen = runs.lookup(key) ?? 0
+        runs.insert(move key, seen + 1)
+    }
+    let shown = std.num.min(limit ?? commands.len(), commands.len())
+    let entries: Vec<HistoryEntry> = []
+    for i in 0..shown {
+        let key = run_key(commands[i])
+        let count = runs.lookup(key) ?? 1
+        runs.insert(move key, count - 1)
+        entries.push(history_entry(commands[i], count))
+    }
+    std.json.encode(entries)
+}
+
+priv fn history_entry(c: Command, run_count: u64) -> HistoryEntry {
+    let pipestatus: Option<Vec<i64>> = .None
+    if c.pipestatus is .Some(text) {
+        let codes: Vec<i64> = []
+        for word in text.split(" ") {
+            let code = std.num.parse_i64(word) catch { std.Malformed {} | std.Overflow {} => continue }
+            codes.push(code)
+        }
+        pipestatus = .Some(move codes)
+    }
+    let flags: Option<Vec<str>> = .None
+    if c.flags is .Some(text) {
+        let words: Vec<str> = []
+        for word in text.split(" ") {
+            if !word.is_empty() {
+                words.push(word.clone())
+            }
+        }
+        if !words.is_empty() {
+            flags = .Some(move words)
+        }
+    }
+    HistoryEntry {
+        timestamp: iso_millis(c.started_at),
+        user: c.session.user.clone(),
+        host: c.session.host.clone(),
+        session: c.session.id.clone(),
+        shell: c.session.shell.clone(),
+        directory: c.directory.clone(),
+        command: c.command.clone(),
+        exit_code: c.exit_code,
+        run_count: run_count,
+        id: if c.uuid.is_empty() { .None } else { .Some(c.uuid.clone()) },
+        author: c.author.clone(),
+        intent: c.intent.clone(),
+        expanded_command: c.expanded_command.clone(),
+        duration_ms: c.duration_ms,
+        pipestatus: move pipestatus,
+        flags: move flags,
+    }
+}

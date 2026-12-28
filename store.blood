@@ -1,0 +1,225 @@
+namespace hmm
+
+priv const SCHEMA_VERSION: i64 = 1
+priv const OPEN_TRIES: u64 = 500
+priv const SCHEMA_1: [str; 5] = [
+    "create table sessions (id text primary key, user text not null, host text not null, shell text not null) without rowid",
+    "create table commands (id integer primary key, session text not null references sessions(id), started_at real not null, duration_ms integer, directory text not null, command text not null, exit_code integer not null, uuid text, deleted_at real, author text, intent text, flags text, pipestatus text, expanded_command text)",
+    "create index commands_by_command on commands(command, started_at)",
+    "create index commands_by_directory on commands(directory, started_at)",
+    "create unique index commands_by_uuid on commands(uuid)",
+]
+
+@derive(Copy, std.Show, std.Eq)
+pub enum StoreError {
+    NewerVersion { found: i64, supported: i64 },
+    BadRow,
+}
+
+pub struct Session {
+    pub id: str
+    pub user: str
+    pub host: str
+    pub shell: str
+}
+
+pub struct Command {
+    pub uuid: str
+    pub session: Session
+    pub started_at: f64
+    pub duration_ms: Option<i64> = .None
+    pub directory: str
+    pub command: str
+    pub exit_code: i64
+    pub author: Option<str> = .None
+    pub intent: Option<str> = .None
+    pub flags: Option<str> = .None
+    pub pipestatus: Option<str> = .None
+    pub expanded_command: Option<str> = .None
+}
+
+/// `since` is inclusive and `before` is exclusive.
+pub struct Filter {
+    pub directory: Option<str> = .None
+    pub exit_code: Option<i64> = .None
+    pub since: Option<f64> = .None
+    pub before: Option<f64> = .None
+    pub prefix: Option<str> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// The caller closes the result with `bsqlite.Database.close`.
+pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    // Busy can occur before any busy timeout applies, so the whole open is retried.
+    for i in 0..OPEN_TRIES {
+        let db = open_once(path) catch {
+            bsqlite.Error.Busy => {
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+            _ => ?,
+        }
+        return db
+    }
+    fail bsqlite.Error.Busy
+}
+
+priv fn open_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    // Checked before any write, so a newer database stays untouched.
+    let version = schema_version(mut db)?
+    let _ = db.exec("pragma journal_mode = wal")?
+    if version < SCHEMA_VERSION {
+        db.transaction_immediate({ tx => migrate(mut tx)? })?
+    }
+    db
+}
+
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("pragma user_version")?
+    let found = int_at(rows, 0, 0)?
+    if found > SCHEMA_VERSION {
+        fail StoreError.NewerVersion { found: found, supported: SCHEMA_VERSION }
+    }
+    found
+}
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    // Read again: another process can migrate while this one waits for the write lock.
+    if schema_version(mut db)? < 1 {
+        for sql in SCHEMA_1 {
+            let _ = db.exec(sql)?
+        }
+        let _ = db.exec("pragma user_version = 1")?
+    }
+}
+
+/// Returns false, and writes nothing, when the uuid is already stored.
+pub fn insert_command(mut db: bsqlite.Database, c: Command) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate({ tx => insert_rows(mut tx, c)? })?
+}
+
+priv fn insert_rows(mut db: bsqlite.Database, c: Command) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query_params("select 1 from commands where uuid = ?", [bsqlite.OwnedVal.text(c.uuid)])?
+    if !found.is_empty() {
+        return false
+    }
+    let _ = db.exec_params(
+        "insert into sessions (id, user, host, shell) values (?, ?, ?, ?) on conflict(id) do nothing",
+        [bsqlite.OwnedVal.text(c.session.id), bsqlite.OwnedVal.text(c.session.user), bsqlite.OwnedVal.text(c.session.host), bsqlite.OwnedVal.text(c.session.shell)],
+    )?
+    let _ = db.exec_params(
+        "insert into commands (uuid, session, started_at, duration_ms, directory, command, exit_code, author, intent, flags, pipestatus, expanded_command) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(c.uuid),
+            bsqlite.OwnedVal.text(c.session.id),
+            bsqlite.OwnedVal.Real(c.started_at),
+            int_or_null(c.duration_ms),
+            bsqlite.OwnedVal.text(c.directory),
+            bsqlite.OwnedVal.text(c.command),
+            bsqlite.OwnedVal.Int(c.exit_code),
+            text_or_null(c.author),
+            text_or_null(c.intent),
+            text_or_null(c.flags),
+            text_or_null(c.pipestatus),
+            text_or_null(c.expanded_command),
+        ],
+    )?
+    true
+}
+
+/// Newest first; deleted rows are excluded.
+pub fn query_commands(mut db: bsqlite.Database, f: Filter) -> Vec<Command> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let sql = "select c.uuid, s.id, s.user, s.host, s.shell, c.started_at, c.duration_ms, c.directory, c.command, c.exit_code, c.author, c.intent, c.flags, c.pipestatus, c.expanded_command from commands c join sessions s on s.id = c.session where c.deleted_at is null"
+    let params: Vec<bsqlite.OwnedVal> = []
+    if f.directory is .Some(d) {
+        sql.push(" and c.directory = ?")
+        params.push(bsqlite.OwnedVal.text(d))
+    }
+    if f.exit_code is .Some(code) {
+        sql.push(" and c.exit_code = ?")
+        params.push(bsqlite.OwnedVal.Int(code))
+    }
+    if f.since is .Some(t) {
+        sql.push(" and c.started_at >= ?")
+        params.push(bsqlite.OwnedVal.Real(t))
+    }
+    if f.before is .Some(t) {
+        sql.push(" and c.started_at < ?")
+        params.push(bsqlite.OwnedVal.Real(t))
+    }
+    if f.prefix is .Some(p) {
+        // shortcut: instr scans every row, use a range on commands_by_command if prefix search is slow.
+        sql.push(" and instr(c.command, ?) = 1")
+        params.push(bsqlite.OwnedVal.text(p))
+    }
+    sql.push(" order by c.started_at desc, c.id desc")
+    if f.limit is .Some(n) {
+        sql.push(" limit ?")
+        params.push(bsqlite.OwnedVal.Int(n.to_i64()))
+    }
+    let rows = db.query_params(sql, params)?
+    let out: Vec<Command> = []
+    for r in 0..rows.len() {
+        out.push(Command {
+            // A JSONL record without an id is stored without one.
+            uuid: opt_text_at(rows, r, 0)? ?? "",
+            session: Session { id: text_at(rows, r, 1)?, user: text_at(rows, r, 2)?, host: text_at(rows, r, 3)?, shell: text_at(rows, r, 4)? },
+            started_at: real_at(rows, r, 5)?,
+            duration_ms: opt_int_at(rows, r, 6)?,
+            directory: text_at(rows, r, 7)?,
+            command: text_at(rows, r, 8)?,
+            exit_code: int_at(rows, r, 9)?,
+            author: opt_text_at(rows, r, 10)?,
+            intent: opt_text_at(rows, r, 11)?,
+            flags: opt_text_at(rows, r, 12)?,
+            pipestatus: opt_text_at(rows, r, 13)?,
+            expanded_command: opt_text_at(rows, r, 14)?,
+        })
+    }
+    out
+}
+
+priv fn int_or_null(v: Option<i64>) -> bsqlite.OwnedVal {
+    if v is .Some(n) { bsqlite.OwnedVal.Int(n) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn text_or_null(v: Option<str>) -> bsqlite.OwnedVal {
+    if v is .Some(s) { bsqlite.OwnedVal.text(s) } else { bsqlite.OwnedVal.Null }
+}
+
+priv fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    let .Some(n) = v.as_i64() else { fail StoreError.BadRow }
+    n
+}
+
+priv fn opt_int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    if v.is_null() {
+        return .None
+    }
+    .Some(int_at(rows, row, column)?)
+}
+
+priv fn real_at(rows: bsqlite.RowSet, row: u64, column: u64) -> f64 fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    let .Some(n) = v.as_f64() else { fail StoreError.BadRow }
+    n
+}
+
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    let .Some(s) = v.as_str() else { fail StoreError.BadRow }
+    s
+}
+
+priv fn opt_text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> fails { StoreError } {
+    let .Some(v) = rows.cell(row, column) else { fail StoreError.BadRow }
+    if v.is_null() {
+        return .None
+    }
+    .Some(text_at(rows, row, column)?)
+}

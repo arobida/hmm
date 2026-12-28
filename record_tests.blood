@@ -1,0 +1,177 @@
+namespace hmm
+
+priv fn run(command: str) -> RawRun {
+    RawRun {
+        command: command.clone(), directory: "/repo", exit_code: "0", started_at: "1700000000.5", ended_at: "1700000001.75",
+        pipestatus: "", expanded_command: "", session: "s1", user: "u", host: "h", shell: "zsh",
+        uuid: "01234567-89ab-cdef-0123-456789abcdef", now: 42.0,
+    }
+}
+
+priv fn standard() -> CaptureFilter fails { RecordError } {
+    CaptureFilter.new([], [], true)?
+}
+
+priv fn recorded(raw: RawRun, f: CaptureFilter) -> bool {
+    record(raw, f) is .Some(_)
+}
+
+priv fn flags_of(command: str) -> str {
+    std.text.join(command_flags(command), " ")
+}
+
+priv fn fake(prefix: str, count: u64) -> str {
+    let out = prefix.clone()
+    for _i in 0..count {
+        out.push("X")
+    }
+    out
+}
+
+test "filters spaces, empty commands, patterns and directories" {
+    let f = CaptureFilter.new(["^secret"], ["/private"], true)?
+    assert(recorded(run("git status"), f))
+    assert(!recorded(run(""), f))
+    assert(!recorded(run(" git status"), f))
+    assert(recorded(run("\tgit status"), f))
+    assert(!recorded(run("secret thing"), f))
+    assert(recorded(run("echo\nsecret"), f))
+    assert(!recorded(RawRun { directory: "/private/x", ..run("ls") }, f))
+}
+
+test "a bad pattern is named" {
+    let named = ""
+    let _ = CaptureFilter.new([], ["("], true) catch {
+        RecordError.BadPattern { option, pattern, why: _ } => {
+            named = "$option $pattern"
+            CaptureFilter.new([], [], false)?
+        },
+    }
+    assert(named == "cwdFilter (")
+}
+
+test "every secret form is refused, and kept with the filter off" {
+    let secrets: Vec<str> = [
+        fake("AKIA", 16), fake("ghp_", 36), fake("gho_", 36), fake("ghu_", 36), fake("ghs_", 36), fake("ghr_", 36),
+        fake("github_pat_", 82), fake("glpat-", 20),
+        fake("xoxa-", 10), fake("xoxb-", 10), fake("xoxp-", 10), fake("xoxo-", 10), fake("xoxs-", 10), fake("xoxr-", 10),
+        fake("https://hooks.slack.com/services/", 5), fake("sk_live_", 24), fake("rk_live_", 24),
+        fake("AIza", 35), fake("npm_", 36), fake("sk-ant-", 20), fake("sk-proj-", 20),
+    ]
+    let on = standard()?
+    let off = CaptureFilter.new([], [], false)?
+    for s in secrets {
+        assert(!recorded(run("export KEY=$s"), on))
+        assert(!recorded(run("echo é\ncurl $s"), on))
+        assert(recorded(run("export KEY=$s"), off))
+        assert(!recorded(RawRun { expanded_command: "tool $s", ..run("t") }, on))
+    }
+    assert(recorded(run(fake("AKIA", 15)), on))
+}
+
+test "filters apply to the expansion; an unsafe expansion is dropped" {
+    let f = CaptureFilter.new(["^forbidden"], [], true)?
+    assert(!recorded(RawRun { expanded_command: "forbidden x", ..run("t") }, f))
+    let secret = fake("AKIA", 16)
+    let .Some(c) = record(RawRun { expanded_command: "K=$secret deploy", ..run("d") }, f) else {
+        assert(false)
+        return
+    }
+    assert(c.expanded_command is .None)
+    let .Some(d) = record(RawRun { expanded_command: "git commit --amend", ..run("gca") }, f) else {
+        assert(false)
+        return
+    }
+    assert(d.expanded_command == .Some("git commit --amend"))
+    assert(d.flags == .Some("--amend"))
+    let .Some(same) = record(RawRun { expanded_command: "ls", ..run("ls") }, f) else {
+        assert(false)
+        return
+    }
+    assert(same.expanded_command is .None)
+}
+
+test "expansion gate keeps text but rejects code and assignments" {
+    let good: Vec<str> = [
+        "git status", "git log --oneline -20", "git reset --soft HEAD~1", "./tool plain-argument",
+        r#"$EDITOR $ZDOTDIR/conf.d/50-aliases.zsh && source "$ZDOTDIR/.zshrc""#, "git status | cat",
+        "git status; pwd", "make || true", "git 'status'", r#"echo $HOME"#, "nvim ~/.zshrc", r#"cd ${HOME}/x"#,
+        "git log --format=%h",
+    ]
+    for t in good {
+        assert(safe_expansion(t))
+    }
+    let bad: Vec<str> = [
+        "", " git status", "git status ", "TOKEN=abc123 ./deploy.sh", "a && TOKEN=x ./b", "env 'X=1' a",
+        r#"echo $(id)"#, "echo `id`", "git status > file", "cat < file", "diff <(a) b", "sleep 1 &",
+        r#"echo ${X:=1}"#, r#"echo ${X:-$(id)}"#, "echo\nsecret", "echo\tx", "-rf /", "(TOKEN=abc printf ok)",
+        "TOKEN+=abc printf ok", "printf ok;TOKEN=abc", "printf ok &&(TOKEN+=abc printf ok)", "echo é", fake("", 8193),
+    ]
+    for t in bad {
+        assert(!safe_expansion(t))
+    }
+}
+
+test "flags match smcli" {
+    assert(flags_of("FOO=1 /usr/bin/git commit -m 'fix it' --amend file") == "-m --amend")
+    assert(flags_of("git commit -m -x") == "-m")
+    assert(flags_of("ls -la | grep --color=auto x") == "-la --color")
+    assert(flags_of("bun i -g x") == "-g")
+    assert(flags_of(r#"echo "a\$b\c" # -n"#) == "")
+    assert(flags_of("tool -- -x") == "")
+    assert(flags_of("echo $$(date) -n") == "-n")
+    assert(flags_of("grep -e 'héllo wörld' --colour=é") == "-e --colour")
+    assert(flags_of("ls -l\ncat -n") == "-l -n")
+}
+
+test "stores the hook values" {
+    let f = standard()?
+    let .Some(c) = record(RawRun { exit_code: "1", pipestatus: " 1  0 ", ..run("false | true -n # é") }, f) else {
+        assert(false)
+        return
+    }
+    assert(c.command == "false | true -n # é")
+    assert(c.exit_code == 1)
+    assert(c.pipestatus == .Some("1 0"))
+    assert(c.flags == .Some("-n"))
+    assert(c.started_at == 1700000000.5)
+    assert(c.duration_ms == .Some(1250))
+    assert(c.session.shell == "zsh")
+    assert(c.author is .None)
+    assert(c.intent is .None)
+    let .Some(m) = record(RawRun { started_at: "", ended_at: "", shell: "bash", ..run("echo 日本\necho 2") }, f) else {
+        assert(false)
+        return
+    }
+    assert(m.started_at == 42.0)
+    assert(m.duration_ms is .None)
+    assert(m.pipestatus is .None)
+    assert(m.flags == .Some(""))
+    let .Some(back) = record(RawRun { started_at: "1700000002,5", ..run("ls") }, f) else {
+        assert(false)
+        return
+    }
+    assert(back.started_at == 1700000002.5)
+    assert(back.duration_ms == .Some(0))
+}
+
+test "invalid values are not recorded" {
+    let f = standard()?
+    let bad: Vec<RawRun> = [
+        RawRun { shell: "tcsh", ..run("ls") },
+        RawRun { exit_code: "256", ..run("ls") },
+        RawRun { exit_code: "-1", ..run("ls") },
+        RawRun { exit_code: "", ..run("ls") },
+        RawRun { directory: "repo", ..run("ls") },
+        RawRun { session: "", ..run("ls") },
+        RawRun { uuid: "01234567-89AB-cdef-0123-456789abcdef", ..run("ls") },
+        RawRun { pipestatus: "0 1 x", ..run("ls") },
+        RawRun { pipestatus: "0 300", ..run("ls") },
+        RawRun { started_at: "0", ..run("ls") },
+        RawRun { ended_at: "inf", ..run("ls") },
+        RawRun { ended_at: "nan", ..run("ls") },
+    ]
+    for r in bad {
+        assert(!recorded(r, f))
+    }
+}

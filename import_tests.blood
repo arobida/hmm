@@ -1,0 +1,166 @@
+namespace hmm
+
+priv fn import_run(path: str, statements: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    for sql in statements {
+        let _ = db.exec(sql)?
+    }
+}
+
+priv fn import_scalar(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    int_at(db.query(sql)?, 0, 0)?
+}
+
+priv fn keep_all(_command: str, _directory: str) -> bool { true }
+
+priv fn keep_public(command: str, _directory: str) -> bool { !command.starts_with("secret") }
+
+priv fn smcli_source(path: str, version: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    import_run(path, [
+        "create table sessions (id text primary key, user text not null, host text not null, shell text not null) without rowid",
+        "create table commands (id integer primary key, session text not null, started_at real not null, duration_ms integer, directory text not null, command text not null, exit_code integer not null, uuid text, deleted_at real, author text, intent text, flags text, pipestatus text, expanded_command text)",
+        "insert into sessions values ('s1', 'u', 'h', 'zsh'), ('empty', 'u', 'h', 'bash')",
+        "insert into commands values (1, 's1', 1.5, 7, '/x', 'ls -l', 0, 'a', null, 'me', 'why', '-l', '0 0', 'ls -l -a')",
+        "insert into commands values (2, 's1', 2.0, null, '/x', 'pwd', 0, null, null, null, null, null, null, null)",
+        "insert into commands values (3, 's1', 2.0, null, '/x', 'pwd', 0, null, 3.0, null, null, null, null, null)",
+        version.clone(),
+    ])?
+}
+
+test "smcli: all columns and sessions, null uuid, deletions, second import adds nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        smcli_source("/s.db", "pragma user_version = 9")?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert import_smcli(mut db, "/s.db", keep_all)? == Imported { read: 3, added: 3, skipped: 0 }
+        assert import_smcli(mut db, "/s.db", keep_all)? == Imported { read: 3, added: 0, skipped: 3 }
+        assert import_scalar(mut db, "select count(*) from sessions")? == 2
+        assert import_scalar(mut db, "select count(*) from commands where deleted_at is not null")? == 1
+        assert import_scalar(mut db, "select count(*) from commands where uuid = 'a' and duration_ms = 7 and author = 'me' and intent = 'why' and flags = '-l' and pipestatus = '0 0' and expanded_command = 'ls -l -a' and started_at = 1.5")? == 1
+        import_run("/s.db", ["update commands set deleted_at = 9.0 where uuid = 'a'"])?
+        assert import_smcli(mut db, "/s.db", keep_all)?.added == 0
+        assert import_scalar(mut db, "select count(*) from commands where deleted_at is not null")? == 2
+    }
+}
+
+test "smcli: another version is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        smcli_source("/s.db", "pragma user_version = 8")?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        let got: Option<Imported> = try import_smcli(mut db, "/s.db", keep_all)
+        assert got.is_none()
+        assert import_scalar(mut db, "select count(*) from sessions")? == 0
+    }
+}
+
+test "smcli: a failure in the middle changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        smcli_source("/s.db", "pragma user_version = 9")?
+        import_run("/s.db", ["insert into commands values (4, 'nosuch', 4.0, null, '/x', x'ff', 'bad', 'z', null, null, null, null, null, null)"])?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        import_run("/h.db", ["create trigger stop before insert on commands when new.uuid = 'z' begin select raise(abort, 'stop'); end"])?
+        let got: Option<Imported> = try import_smcli(mut db, "/s.db", keep_all)
+        assert got.is_none()
+        assert import_scalar(mut db, "select count(*) from commands")? == 0
+        assert import_scalar(mut db, "select count(*) from sessions")? == 0
+    }
+}
+
+priv fn atuin_source(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    import_run(path, [
+        "create table history (id text, timestamp integer, duration integer, exit integer, command text, cwd text, session text, hostname text, deleted_at integer)",
+        "insert into history values ('a', 1700000000000000000, 1000000000, 0, 'git status', '/tmp', 's', 'host:user', null)",
+        "insert into history values ('b', 1700000001000000000, -1, 1, 'secret one', '/tmp', 's', 'host', null)",
+        "insert into history values ('c', 1700000002000000000, 0, 0, 'rm x', '/tmp', 's', 'host:user', 1700000003000000000)",
+    ])?
+}
+
+test "atuin: rows, filter, tombstones, replace" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        atuin_source("/a.db")?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert import_atuin(mut db, "/a.db", false, keep_public)? == Imported { read: 3, added: 2, skipped: 1 }
+        assert import_atuin(mut db, "/a.db", false, keep_public)?.added == 0
+        assert import_scalar(mut db, "select count(*) from commands c join sessions s on s.id = c.session where c.uuid = 'a' and c.duration_ms = 1000 and s.host = 'host' and s.user = 'user' and s.shell = 'unknown' and s.id = 'atuin-s'")? == 1
+        assert import_scalar(mut db, "select count(*) from commands where deleted_at is not null")? == 1
+        // A filtered row still applies its deletion.
+        import_run("/a.db", ["update history set deleted_at = 5 where id = 'a'"])?
+        assert import_atuin(mut db, "/a.db", false, keep_public)?.added == 0
+        assert import_scalar(mut db, "select count(*) from commands where deleted_at is not null")? == 2
+        import_run("/h.db", ["insert into sessions values ('own', 'u', 'h', 'zsh')", "insert into commands (session, started_at, directory, command, exit_code, uuid) values ('own', 1.0, '/', 'mine', 0, 'mine')"])?
+        assert import_atuin(mut db, "/a.db", true, keep_all)?.added == 3
+        assert import_scalar(mut db, "select count(*) from commands")? == 3
+        assert import_scalar(mut db, "select count(*) from sessions")? == 1
+    }
+}
+
+test "atuin: a failed replace keeps the history; a non-atuin file is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        atuin_source("/a.db")?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert import_atuin(mut db, "/a.db", false, keep_all)?.added == 3
+        import_run("/a.db", ["insert into history values ('d', 1800000000000000000, 0, 0, null, '/tmp', 's', 'h:u', null)"])?
+        let got: Option<Imported> = try import_atuin(mut db, "/a.db", true, keep_all)
+        assert got.is_none()
+        assert import_scalar(mut db, "select count(*) from commands")? == 3
+        smcli_source("/s.db", "pragma user_version = 9")?
+        let wrong: Option<Imported> = try import_atuin(mut db, "/s.db", true, keep_all)
+        assert wrong.is_none()
+        assert import_scalar(mut db, "select count(*) from commands")? == 3
+    }
+}
+
+test "jsonl: with and without id, second import adds nothing, filter" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.write_text("/e.jsonl", r#"{"id":"i1","session":"s9","user":"u","shell":"zsh","host":"h","command":"ll","expandedCommand":"ls -l","timestamp":"2023-11-14T22:13:20.500Z","directory":"/x","exitCode":2,"durationMs":4,"pipestatus":[0,2],"author":"me"}
+
+{"user":"u","shell":"zsh","command":"pwd","timestamp":"2023-11-14T22:13:21+01:00","directory":"/x","exitCode":0}
+{"user":"u","shell":"zsh","command":"secret","timestamp":"2023-11-14T22:13:22Z","directory":"/x","exitCode":0}
+"#)?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        let filter = CaptureFilter.new(["^secret"], [], false)?
+        assert import_jsonl(mut db, "/e.jsonl", { c, d => filter.allows(c, d) })? == Imported { read: 3, added: 2, skipped: 1 }
+        assert import_jsonl(mut db, "/e.jsonl", keep_public)?.added == 0
+        assert import_scalar(mut db, "select count(*) from commands where uuid = 'i1' and started_at = 1700000000.5 and pipestatus = '0 2' and expanded_command = 'ls -l' and duration_ms = 4 and session = 's9'")? == 1
+        assert import_scalar(mut db, "select count(*) from commands where uuid is null and session = 'imported-u-zsh'")? == 1
+    }
+}
+
+test "jsonl: a bad line is reported with its number and nothing is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let good = r#"{"user":"u","shell":"zsh","command":"pwd","timestamp":"2023-11-14T22:13:21Z","directory":"/x","exitCode":0}"#
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        for bad_line in ["{oops", "{} x", "{\"user\":\"u\"}"] {
+            std.sys.write_text("/e.jsonl", "${good}\n${bad_line}\n")?
+            let _ = import_jsonl(mut db, "/e.jsonl", keep_all) catch {
+                ImportError.BadRecord { line, .. } => {
+                    assert line == 2
+                    continue
+                },
+                _ => ?,
+            }
+            assert false
+        }
+        assert import_scalar(mut db, "select count(*) from commands")? == 0
+        std.sys.write_text("/e.json", "[${good}]")?
+        assert import_jsonl(mut db, "/e.json", keep_all)?.added == 1
+    }
+}
+
+test "smcli: refused rows are never written, expansions included" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        smcli_source("/s.db", "pragma user_version = 9")?
+        import_run("/s.db", ["insert into commands values (4, 's1', 4.0, null, '/x', 'll', 0, 'w', null, null, null, null, null, 'secret-tool')"])?
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        assert import_smcli(mut db, "/s.db", keep_public)? == Imported { read: 4, added: 3, skipped: 0, pruned: 1 }
+        assert import_scalar(mut db, "select count(*) from commands where uuid = 'w'")? == 0
+    }
+}

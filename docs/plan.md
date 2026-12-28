@@ -147,6 +147,15 @@ If 0.1 fails, stop and choose another terminal approach before phase 5.
 
 Bash needs the most care: it has three hook modes (bash-preexec, PS0 and the DEBUG trap).
 
+#### Phase 1 results
+
+- All tasks are done. 42 Blood tests, 12 command line tests and the shell tests (zsh, bash 3.2, bash 5.3 with PS0 and with bash-preexec, fish) pass.
+- Import copied all 22,838 smcli commands. A second import added none.
+- `record` takes 25 ms (median), against 9.8 ms for smcli. 16 ms of that is the `bsqlite` checkpoint when the last connection closes; with another connection open it takes 9.3 ms. `bsqlite` has no public way to skip it. The hook runs in the background, so the prompt does not wait.
+- The bash hook keeps a leading space, so private commands stay out of history. smcli loses it.
+- Limits: on bash 3.2, `hmm` and smcli cannot both capture. The account name lookup is macOS and BSD only, so task 9.2 must replace it.
+- For later phases: `save_config`, `cache_dir` and `resolve_config_path` were removed until a command needs them. A new `save_config` must write through a symlinked config file.
+
 ### Phase 2: search and suggestions
 
 | Task | Done when |

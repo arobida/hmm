@@ -1,0 +1,26 @@
+namespace hmm
+
+priv fn assigns(shell: str, binary: str, line: str) -> bool {
+    let snippet = shell_init(shell, binary) catch {
+        ShellError.UnknownShell { .. } => return false,
+    }
+    snippet.contains(line)
+}
+
+test "rejects an unknown shell" {
+    let got = shell_init("tcsh", "/bin/hmm") catch {
+        ShellError.UnknownShell { shell } => shell.clone(),
+    }
+    assert(got == "tcsh")
+}
+
+test "quotes a binary path with a space and a single quote" {
+    assert(assigns("zsh", "/a b/it's", r"_hmm_bin='/a b/it'\''s'"))
+    assert(assigns("bash", "/a b/it's", r"_hmm_bin='/a b/it'\''s'"))
+    assert(assigns("fish", "/a b/it's", r"set -g _hmm_bin '/a b/it\'s'"))
+}
+
+test "quotes a backslash for fish only" {
+    assert(assigns("fish", r"/a\b", r"set -g _hmm_bin '/a\\b'"))
+    assert(assigns("zsh", r"/a\b", r"_hmm_bin='/a\b'"))
+}

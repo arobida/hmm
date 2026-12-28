@@ -1,0 +1,33 @@
+namespace hmm
+
+priv const TOKEN: str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+priv fn prune_row(mut db: bsqlite.Database, uuid: str, session: str, command: str, expanded: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = insert_command(mut db, Command {
+        uuid: uuid.clone(),
+        session: Session { id: session.clone(), user: "u", host: "h", shell: "zsh" },
+        started_at: 1.0,
+        directory: "/x",
+        command: command.clone(),
+        exit_code: 0,
+        expanded_command: expanded.clone(),
+    })?
+}
+
+test "prune: a dry run lists masked commands and changes nothing; a real run removes rows and empty sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = open_store("/h.db")?
+        defer bsqlite.Database.close(move db)
+        prune_row(mut db, "1", "keep", "ls", .None)?
+        prune_row(mut db, "2", "gone", "echo $TOKEN", .None)?
+        prune_row(mut db, "3", "gone", "deploy", .Some("private deploy --now"))?
+        prune_row(mut db, "4", "gone", "private key hunter2", .None)?
+        let filter = CaptureFilter.new(["^private"], [], true)?
+        let dry = prune(mut db, filter, filter, true)?
+        assert dry.commands == ["echo ***", "deploy", "private ***"]
+        assert query_commands(mut db, Filter {})?.len() == 4
+        assert prune(mut db, filter, filter, false)?.commands.len() == 3
+        assert query_commands(mut db, Filter {})?.len() == 1
+        assert int_at(db.query("select count(*) from sessions")?, 0, 0)? == 1
+    }
+}

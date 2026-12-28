@@ -1,0 +1,104 @@
+namespace hmm
+
+priv layer std.sys.Env.Vars(vars: Map<str, str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match vars.get(name) catch { NotFound => return .None } {
+            v => .Some(v.clone()),
+        }
+    }
+    ..
+}
+
+priv fn env(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let out = Map.new()
+    for (name, value) in pairs {
+        out.insert(name.clone(), value.clone())
+    }
+    out
+}
+
+priv fn paths() -> [str; 2] needs { std.sys.Env } fails { ConfigError } {
+    [config_path()?, database_path()?]
+}
+
+test "paths default under home" {
+    provide { std.sys.Env.Snapshot, std.sys.Env.Vars(env([("HOME", "/h")])) } {
+        assert paths()? == ["/h/.config/hmm/config.json", "/h/.local/state/hmm/history.db"]
+    }
+}
+
+test "paths follow absolute XDG values without home" {
+    provide { std.sys.Env.Snapshot, std.sys.Env.Vars(env([("XDG_CONFIG_HOME", "/c"), ("XDG_STATE_HOME", "/s"), ("XDG_CACHE_HOME", "/k")])) } {
+        assert paths()? == ["/c/hmm/config.json", "/s/hmm/history.db"]
+    }
+}
+
+test "relative and empty XDG values are ignored" {
+    provide { std.sys.Env.Snapshot, std.sys.Env.Vars(env([("HOME", "/h"), ("XDG_CONFIG_HOME", "rel"), ("XDG_STATE_HOME", ""), ("XDG_CACHE_HOME", "rel"), ("HMM_CONFIG", ""), ("HMM_DB", "")])) } {
+        assert paths()? == ["/h/.config/hmm/config.json", "/h/.local/state/hmm/history.db"]
+    }
+}
+
+test "HMM_CONFIG and HMM_DB come first" {
+    provide { std.sys.Env.Snapshot, std.sys.Env.Vars(env([("HMM_CONFIG", "/a.json"), ("HMM_DB", "/a.db"), ("XDG_CONFIG_HOME", "/c"), ("XDG_STATE_HOME", "/s")])) } {
+        assert config_path()? == "/a.json"
+        assert database_path()? == "/a.db"
+    }
+}
+
+test "missing home is an error" {
+    provide { std.sys.Env.Snapshot, std.sys.Env.Vars(env([("HOME", "")])) } {
+        let path = config_path() catch {
+            ConfigError.NoHome => return,
+            _ => ?,
+        }
+        assert path == ""
+        assert false
+    }
+}
+
+test "a missing file gives the defaults" {
+    provide { std.sys.MemFs } {
+        let c = load_config("/c/config.json")?
+        assert c == Config {}
+        assert c.secrets_filter
+        assert !(c.up_key || c.left_key || c.right_key || c.ctrl_r_key || c.ctrl_t_key || c.ctrl_g_key || c.ctrl_o_key)
+    }
+}
+
+test "loads a full smcli file and skips the other fields" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/config.json", std.bytes.of_str("{\"builtin\":true,\"ollamaModel\":\"m\",\"ollamaDimension\":3,\"atCompletionInline\":false,\"later\":{\"a\":[1]},\"historyFilter\":[\"^ls\"],\"cwdFilter\":[\"/tmp\"],\"secretsFilter\":false,\"upKey\":true,\"leftKey\":true,\"rightKey\":true,\"ctrlRKey\":true,\"ctrlTKey\":true,\"ctrlGKey\":true,\"ctrlOKey\":true,\"atCompletionLsColors\":true,\"potionPath\":\"~/p\",\"ignoreFile\":\"ignore\"}").view_of())?
+        let c = load_config("/config.json")?
+        assert c == Config {
+            history_filter: ["^ls"],
+            cwd_filter: ["/tmp"],
+            secrets_filter: false,
+            up_key: true,
+            left_key: true,
+            right_key: true,
+            ctrl_r_key: true,
+            ctrl_t_key: true,
+            ctrl_g_key: true,
+            ctrl_o_key: true,
+            at_completion_ls_colors: true,
+            potion_path: .Some("~/p"),
+            ignore_file: .Some("ignore"),
+        }
+    }
+}
+
+test "malformed JSON names the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/config.json", std.bytes.of_str("{\"upKey\":").view_of())?
+        let c = load_config("/config.json") catch {
+            ConfigError.Malformed { path, .. } => {
+                assert path == "/config.json"
+                return
+            },
+            _ => ?,
+        }
+        assert c == Config {}
+        assert false
+    }
+}

@@ -1,0 +1,88 @@
+namespace hmm
+
+/// `path` is the config file that did not parse. `field` is empty when the text itself is not JSON.
+@derive(std.Show, std.Eq)
+pub enum ConfigError {
+    NoHome,
+    Malformed { path: str, field: str, expected: str, found: str },
+}
+
+/// The names in the file are smcli's, so a copied smcli config loads. Its other fields are skipped.
+/// All keys are off: hmm must not bind keys next to smcli.
+@derive(std.Json, std.Show, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Config {
+    pub history_filter: Vec<str> = []
+    pub cwd_filter: Vec<str> = []
+    pub secrets_filter: bool = true
+    pub up_key: bool = false
+    pub left_key: bool = false
+    pub right_key: bool = false
+    pub ctrl_r_key: bool = false
+    pub ctrl_t_key: bool = false
+    pub ctrl_g_key: bool = false
+    pub ctrl_o_key: bool = false
+    pub at_completion_ls_colors: bool = false
+    @std.Json(omit_empty)
+    pub potion_path: Option<str> = .None
+    @std.Json(omit_empty)
+    pub ignore_file: Option<str> = .None
+}
+
+priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if v != "" => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    match env_value("HOME") {
+        .Some(home) if home.starts_with("/") => home,
+        _ => fail ConfigError.NoHome,
+    }
+}
+
+/// The XDG spec says to ignore a relative value.
+priv fn xdg_dir(name: str, fallback: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    match env_value(name) {
+        .Some(dir) if dir.starts_with("/") => std.path.join(dir, "hmm"),
+        _ => std.path.join(std.path.join(home_dir()?, fallback), "hmm"),
+    }
+}
+
+pub fn config_path() -> str needs { std.sys.Env } fails { ConfigError } {
+    match env_value("HMM_CONFIG") {
+        .Some(path) => path,
+        .None => std.path.join(xdg_dir("XDG_CONFIG_HOME", ".config")?, "config.json"),
+    }
+}
+
+pub fn database_path() -> str needs { std.sys.Env } fails { ConfigError } {
+    match env_value("HMM_DB") {
+        .Some(path) => path,
+        .None => std.path.join(xdg_dir("XDG_STATE_HOME", ".local/state")?, "history.db"),
+    }
+}
+
+/// A missing file gives the defaults.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Config {},
+        std.Malformed => fail ConfigError.Malformed {
+            path: path.clone(),
+            field: "",
+            expected: "UTF-8 text",
+            found: "other bytes",
+        },
+        _ => ?,
+    }
+    std.json.decode<Config>(text) catch {
+        std.json.Bad { expected, found, field, .. } => fail ConfigError.Malformed {
+            path: path.clone(),
+            field: "$field",
+            expected: "$expected",
+            found: "$found",
+        },
+    }
+}

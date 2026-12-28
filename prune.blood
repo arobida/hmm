@@ -1,0 +1,61 @@
+namespace hmm
+
+/// `commands` are the refused commands, oldest first, with likely secrets masked.
+pub struct PruneReport {
+    pub commands: Vec<str>
+}
+
+/// Removes every row the filter refuses, soft-deleted rows included, and sessions left empty.
+/// A dry run changes nothing. A real run also erases the removed text from the file and its -wal.
+pub fn prune(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter, dry_run: bool) -> PruneReport needs { std.sys.Fs } fails { bsqlite.Error, StoreError, PruneError } {
+    if dry_run {
+        let found = refused_rows(mut db, filter, mask)?
+        return PruneReport { commands: found.commands.clone() }
+    }
+    let commands = db.transaction_immediate({ tx => delete_refused(mut tx, filter, mask)? })?
+    // Always, also with nothing to delete: an earlier run can have stopped before this step.
+    let _ = db.exec("vacuum")?
+    let state = db.query("pragma wal_checkpoint(truncate)")?
+    if int_at(state, 0, 0)? != 0 {
+        fail PruneError.NotErased
+    }
+    PruneReport { commands: move commands }
+}
+
+@derive(Copy, std.Show, std.Eq)
+pub enum PruneError {
+    /// Another process holds the database, so removed text can remain in the -wal file.
+    NotErased,
+}
+
+priv struct Refused {
+    ids: Vec<i64>
+    commands: Vec<str>
+}
+
+priv fn refused_rows(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter) -> Refused needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select id, command, directory, expanded_command from commands order by started_at, id")?
+    let found = Refused { ids: [], commands: [] }
+    for r in 0..rows.len() {
+        let command = text_at(rows, r, 1)?
+        let directory = text_at(rows, r, 2)?
+        let allowed = CaptureFilter.allows(filter, command, directory)
+        if allowed && opt_text_at(rows, r, 3)? is .Some(e) {
+            allowed = CaptureFilter.allows(filter, e, directory)
+        }
+        if !allowed {
+            found.ids.push(int_at(rows, r, 0)?)
+            found.commands.push(CaptureFilter.mask(mask, command))
+        }
+    }
+    found
+}
+
+priv fn delete_refused(mut db: bsqlite.Database, filter: CaptureFilter, mask: CaptureFilter) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let found = refused_rows(mut db, filter, mask)?
+    for id in found.ids {
+        let _ = db.exec_params("delete from commands where id = ?", [bsqlite.OwnedVal.Int(id)])?
+    }
+    let _ = db.exec("delete from sessions where id not in (select session from commands)")?
+    found.commands.clone()
+}

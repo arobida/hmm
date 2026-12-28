@@ -1,0 +1,58 @@
+namespace hmm
+
+priv fn refused(args: Vec<str>) -> bool {
+    let got: Option<Action> = try parse_args(args)
+    got.is_none()
+}
+
+test "cli: every command" {
+    assert parse_args(["record", "zsh", "s", "/d", "0", "0", "1", "2"])? == Action.Record { shell: "zsh", session: "s", directory: "/d", exit_code: "0", pipestatus: "0", started_at: "1", ended_at: "2" }
+    assert parse_args(["shell-init", "fish"])? == Action.ShellInit { shell: "fish" }
+    assert parse_args(["history", "--limit", "3", "--json"])? == Action.History { json: true, limit: .Some(3) }
+    assert parse_args(["import", "smcli"])? == Action.ImportSmcli { path: .None }
+    assert parse_args(["import", "atuin", "--replace", "/a"])? == Action.ImportAtuin { replace: true, path: .Some("/a") }
+    assert parse_args(["import", "jsonl", "/j"])? == Action.ImportJsonl { path: "/j" }
+    assert parse_args(["prune", "--dry-run"])? == Action.Prune { dry_run: true }
+    assert parse_args(["help"])? == Action.Help { topic: "" }
+    assert parse_args(["import", "atuin", "--help"])? == Action.Help { topic: "import" }
+    assert parse_args(["--version"])? == Action.Version
+}
+
+test "cli: usage errors" {
+    assert refused([])
+    assert refused(["suggest"])
+    assert refused(["record", "zsh"])
+    assert refused(["shell-init", "tcsh"])
+    assert refused(["history", "--limit"])
+    assert refused(["history", "--limit", "-1"])
+    assert refused(["import", "jsonl"])
+    assert refused(["import", "smcli", "--replace"])
+    assert refused(["import", "atuin", "a", "b"])
+    assert refused(["prune", "--force"])
+}
+
+test "cli: a --help value of record is data" {
+    assert parse_args(["record", "zsh", "s", "/d", "0", "--help", "1", "2"])? is .Record { .. }
+}
+
+test "cli: stored text cannot drive the terminal" {
+    assert escape_controls("a\x1b[2J\nb\té€\x7f\u{9b}") == "a\\x1b[2J\\nb\\té€\\x7f\\x9b"
+}
+
+test "cli: smcli timestamps" {
+    assert iso_millis(0.0) == "1970-01-01T00:00:00.000Z"
+    assert iso_millis(1700000000.0625) == "2023-11-14T22:13:20.062Z"
+}
+
+test "cli: history json, newest first, with run counts" {
+    let commands: Vec<Command> = []
+    for i in [2u64, 1] {
+        commands.push(Command { uuid: "$i", session: Session { id: "s", user: "u", host: "h", shell: "zsh" }, started_at: i.to_f64(), directory: "/", command: "ls", exit_code: 0, pipestatus: .Some("0 1") })
+    }
+    let text = history_json(commands, .Some(1))
+    assert text.contains(r#""runCount":2"#)
+    assert text.contains(r#""pipestatus":[0,1]"#)
+    assert text.contains(r#""exitCode":0"#)
+    assert !text.contains(r#""id":"1""#)
+    assert !text.contains("author")
+}

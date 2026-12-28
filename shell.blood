@@ -1,0 +1,451 @@
+namespace hmm
+
+@derive(std.Show, std.Eq)
+pub enum ShellError {
+    UnknownShell { shell: str },
+}
+
+/// The hooks for "zsh", "bash" or "fish" that report each command to `binary record`.
+pub fn shell_init(shell: str, binary: str) -> str fails { ShellError } {
+    match shell {
+        "zsh" => ZSH_HOOKS.replace("@BIN@", posix_quote(binary)),
+        "bash" => BASH_HOOKS.replace("@BIN@", posix_quote(binary)),
+        "fish" => FISH_HOOKS.replace("@BIN@", fish_quote(binary)),
+        _ => fail ShellError.UnknownShell { shell: shell.clone() },
+    }
+}
+
+priv fn posix_quote(s: str) -> str {
+    let body = s.replace("'", "'\\''")
+    "'$body'"
+}
+
+priv fn fish_quote(s: str) -> str {
+    let body = s.replace("\\", "\\\\").replace("'", "\\'")
+    "'$body'"
+}
+
+priv const ZSH_HOOKS: str = r##"# hmm: shell capture. Native HISTFILE is left untouched. HISTORY_IGNORE is honored; other
+# zshaddhistory hooks may reject commands without hmm knowing. Pipeline statuses are recorded.
+if [[ ${_hmm_installed-} != 1 ]]; then
+    zmodload -F zsh/datetime p:EPOCHREALTIME p:EPOCHSECONDS 2>/dev/null
+    _hmm_bin=@BIN@
+    _hmm_installed=1
+    _hmm_pending=0
+    _hmm_session=$$-${EPOCHSECONDS:-0}-$RANDOM
+    export HMM_SESSION=$_hmm_session
+    _hmm_expanded=
+    _hmm_executed=
+    # A cheap pre-check; hmm record applies the full rule (`safe_expansion`). Nothing that runs code or redirects is sent.
+    _hmm_safe() {
+        local s=$1
+        (( $#s > 0 && $#s <= 8192 )) || return 1
+        [[ $s != *[^\ -~]* && $s != *'$('* && $s != *'`'* && $s != *[\<\>]* ]] || return 1
+        setopt localoptions norematchpcre
+        ! [[ $s =~ "(^|[ ({;&|\"'])[A-Za-z_][A-Za-z0-9_]*\\+?=" ]]
+    }
+    # $1 is preexec's typed text, $2 is preexec's $3. Only a confirmed leading regular alias is kept.
+    _hmm_alias() {
+        local typed=$1 executed=$2 name body expanded
+        [[ $typed == [A-Za-z_]* ]] || return
+        name=${typed%% *}
+        [[ $name != *[^A-Za-z0-9_]* && ( $typed == "$name" || $typed == "$name "* ) ]] || return
+        [[ -n ${aliases[$name]-} && -z ${galiases[$name]-} && -z ${saliases[$name]-} ]] || return
+        body=${aliases[$name]}
+        [[ $body == *' ' ]] && return
+        expanded=$body${typed#$name}
+        # $3 must be that expansion: a differing format is not proof, and a suppressed alias must not be labeled.
+        [[ $executed == "$expanded" ]] || return
+        _hmm_safe "$expanded" || return
+        [[ $expanded != "$typed" ]] || return
+        _hmm_expanded=$expanded
+    }
+    _hmm_start() {
+        _hmm_pending=0
+        _hmm_expanded=
+        _hmm_executed=
+        # HISTORY_IGNORE is the user's own list of commands to keep out of history.
+        if [[ -n ${HISTORY_IGNORE-} && $1 == ${~HISTORY_IGNORE} ]]; then return; fi
+        _hmm_started=${EPOCHREALTIME-}
+        _hmm_command=$1
+        _hmm_executed=$3
+        _hmm_directory=$PWD
+        _hmm_pending=1
+        _hmm_alias "$1" "$3"
+    }
+    _hmm_record() {
+        local -a args
+        local exp=
+        _hmm_safe "${_hmm_expanded-}" && exp=$_hmm_expanded
+        args=(record zsh "$_hmm_session" "$_hmm_directory" "$1" "$3" "$_hmm_started" "$2")
+        builtin printf '%s\n%s\n' "$exp" "$_hmm_command" | "$_hmm_bin" "${args[@]}" || printf 'hmm: command metadata was not saved.\n' >&2
+    }
+    _hmm_finish() {
+        local exit_code=$1 pipe=$2 ended=${EPOCHREALTIME-}
+        if [[ $_hmm_pending == 1 ]]; then
+            _hmm_pending=0
+            # Record in a disowned process so the prompt never waits; at exit, finish first.
+            if [[ -n ${HMM_SYNC-} || ${3-} == exit ]]; then
+                _hmm_record "$exit_code" "$ended" "$pipe"
+            else
+                _hmm_record "$exit_code" "$ended" "$pipe" &!
+            fi
+        fi
+        return "$exit_code"
+    }
+    # Hook arrays rather than precmd()/zshexit() themselves, so later definitions of those can't replace ours.
+    # Zsh restores $? and $pipestatus before each hook; ours goes first to read them unaltered.
+    _hmm_precmd() {
+        local exit_code=$? codes=("${pipestatus[@]}")
+        local IFS=$' \t\n'  # the hook's own splitting, whatever the user's IFS; joins with a space
+        local pipe="${codes[*]}"
+        _hmm_finish "$exit_code" "$pipe"
+    }
+    _hmm_zshexit() {
+        local exit_code=$? codes=("${pipestatus[@]}")
+        local IFS=$' \t\n'  # the hook's own splitting, whatever the user's IFS; joins with a space
+        local pipe="${codes[*]}"
+        _hmm_finish "$exit_code" "$pipe" exit
+    }
+    autoload -Uz add-zsh-hook
+    add-zsh-hook preexec _hmm_start
+    add-zsh-hook precmd _hmm_precmd
+    add-zsh-hook zshexit _hmm_zshexit
+    precmd_functions=(_hmm_precmd ${precmd_functions:#_hmm_precmd})
+    zshexit_functions=(_hmm_zshexit ${zshexit_functions:#_hmm_zshexit})
+fi
+"##
+
+priv const BASH_HOOKS: str = r##"# hmm: shell capture. Native HISTFILE is left untouched. Records commands Bash retains in history;
+# pipeline status is recorded in PS0/DEBUG mode and bash-preexec >= 0.4.0 (BP_PIPESTATUS); older versions omit it.
+# In PS0/bash-preexec mode, an unchanged history number is ambiguous with
+# ignoredups, so when HISTCONTROL/HISTIGNORE exclusions are configured that command is conservatively omitted.
+# HISTIGNORE's bare & pattern is not interpreted. Hook: bash-preexec when loaded, else PS0 (Bash 4.4+),
+# else a DEBUG trap (HMM_BASH_HOOK=debug forces it).
+if [[ ${_hmm_installed-} != 1 ]]; then
+    _hmm_mode=debug
+    if [[ ${HMM_BASH_HOOK-} != debug ]]; then
+        if [[ -n ${bash_preexec_imported-}${__bp_imported-} ]] && declare -p preexec_functions precmd_functions &>/dev/null; then
+            _hmm_mode=bash-preexec
+        elif (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then
+            _hmm_mode=ps0
+        fi
+    fi
+    if [[ $_hmm_mode == debug ]] && { [[ -n $(trap -p DEBUG) || -n $(trap -p EXIT) || $- == *T* ]] || shopt -q extdebug; }; then
+        printf 'hmm: capture not installed: existing DEBUG/EXIT trap, functrace, or extdebug.\n' >&2
+    else
+        _hmm_bin=@BIN@
+        _hmm_installed=1
+        _hmm_pending=0
+        _hmm_armed=0
+        _hmm_debug_pipe=
+        _hmm_nul=
+        _hmm_history_number=
+        _hmm_directory=$PWD
+        # Bash before 5.0 has no EPOCHREALTIME; derive whole seconds from SECONDS without forking per command.
+        _hmm_epoch=$(( $(date +%s) - SECONDS ))
+        _hmm_session=$$-$_hmm_epoch-$RANDOM
+        export HMM_SESSION=$_hmm_session
+        _hmm_expanded=
+        # PS0 writes in a subshell; transfer text through a private, uniquely created file.
+        _hmm_expdir= _hmm_expfile=
+        if [[ $_hmm_mode == ps0 ]]; then
+            _hmm_expdir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/hmm-exp.XXXXXXXXXX")
+            if [[ -n $_hmm_expdir ]]; then
+                _hmm_expfile=$(umask 077; mktemp "$_hmm_expdir/body.XXXXXXXXXX")
+            fi
+        fi
+        # A cheap pre-check; hmm record applies the full rule (`safe_expansion`). Nothing that runs code or redirects is sent.
+        _hmm_safe() {
+            local LC_ALL=C s=$1
+            local assign="(^|[ ({;&|\"'])[A-Za-z_][A-Za-z0-9_]*\\+?="
+            [[ -n $s && ${#s} -le 8192 ]] || return 1
+            [[ $s != *[^\ -~]* && $s != *'$('* && $s != *'`'* && $s != *[\<\>]* ]] && ! [[ $s =~ $assign ]]
+        }
+        # bash 3.2 has no BASH_ALIASES. Parse `alias --` output; never eval it.
+        _hmm_alias_body() {
+            local line q="'"
+            line=$(alias -- "$1" 2>/dev/null) || return 0
+            [[ $line == "alias $1="* ]] || return 0
+            line=${line#"alias $1="}
+            [[ $line == "$q"*"$q" ]] || return 0
+            # Printed quote escapes are shell syntax, not the original body. Keep these typed-only.
+            [[ $line != *"$q\\$q$q"* ]] || return 0
+            line=${line#"$q"}
+            line=${line%"$q"}
+            printf '%s' "$line"
+        }
+        # Look up the first word now. The next prompt would see an alias the command itself redefined.
+        _hmm_set_expanded() {
+            local typed=$1 name body
+            _hmm_expanded=
+            shopt -q expand_aliases || return 0
+            [[ $typed =~ ^[A-Za-z_][A-Za-z0-9_]*($|[[:space:]]) ]] || return 0
+            name=${typed%%[[:space:]]*}
+            if (( BASH_VERSINFO[0] >= 4 )); then
+                body=${BASH_ALIASES[$name]-}
+            else
+                body=$(_hmm_alias_body "$name")
+            fi
+            [[ -n $body && $body != *' ' ]] || return 0
+            _hmm_expanded=$body${typed#"$name"}
+            _hmm_safe "$_hmm_expanded" && [[ $_hmm_expanded != "$typed" ]] || _hmm_expanded=
+        }
+        _hmm_ps0_alias() {
+            local entry
+            _hmm_expanded=
+            entry=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null) || true
+            # An unchanged history number is the previous command, not this one.
+            if [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]][[:space:]](.*)$ && ${BASH_REMATCH[1]} != "$_hmm_history_number" ]]; then
+                _hmm_set_expanded "${BASH_REMATCH[2]}"
+            fi
+            [[ -n $_hmm_expfile ]] || return 0
+            (umask 077; printf '%s\n' "$_hmm_expanded" >| "$_hmm_expfile") 2>/dev/null || true
+        }
+        _hmm_record() {
+            # The expansion (empty unless trusted) and the command go on stdin, so neither shows in process arguments.
+            local -a args
+            local exp=
+            _hmm_safe "${_hmm_expanded-}" && exp=$_hmm_expanded
+            args=(record bash "$_hmm_session" "$_hmm_directory" "$1" "${3-}" "$_hmm_started" "$2")
+            builtin printf '%s\n%s\n' "$exp" "$_hmm_command" | "$_hmm_bin" "${args[@]}" || printf 'hmm: command metadata was not saved.\n' >&2
+        }
+        # PS0 and bash-preexec don't pass the typed text, so take it from Bash's own history. That also means
+        # a line Bash kept out of history (HISTCONTROL=ignorespace/ignoreboth, HISTIGNORE) is never recorded.
+        _hmm_history_command() {
+            local entry number
+            shopt -oq history || return 1
+            entry=$(HISTTIMEFORMAT= builtin history 1)
+            [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]][[:space:]](.*)$ ]] || return 1
+            number=${BASH_REMATCH[1]}
+            _hmm_command=${BASH_REMATCH[2]}
+            if [[ $number == "$_hmm_history_number" ]]; then
+                # No new entry: ignoredups merged it (record it), or an exclusion dropped it (cannot tell which
+                # when one is configured, so leave it out).
+                if [[ ${HISTCONTROL-} == *ignorespace* || ${HISTCONTROL-} == *ignoreboth* || -n ${HISTIGNORE-} ]]; then
+                    return 1
+                fi
+            fi
+            _hmm_history_number=$number
+        }
+        _hmm_preexec() {
+            local prior_status=$2 codes=("${PIPESTATUS[@]}") entry
+            local IFS=$' \t\n'  # the hook's own splitting, whatever the user's IFS; joins with a space
+            local pipe="${codes[*]}"
+            _hmm_debug_pipe=$pipe
+            if [[ $_hmm_armed == 1 && $1 != _hmm_prompt && $1 != _hmm_ready ]]; then
+                _hmm_started=${EPOCHREALTIME:-$((_hmm_epoch + SECONDS))}
+                _hmm_started=${_hmm_started/,/.}
+                _hmm_armed=0
+                _hmm_pending=1
+                _hmm_directory=$PWD
+                _hmm_command=$1
+                entry=$(HISTTIMEFORMAT= builtin history 1)
+                if [[ $entry =~ ^[[:space:]]*([0-9]+)[*[:space:]][[:space:]](.*)$ ]]; then
+                    if [[ ${BASH_REMATCH[1]} != "$_hmm_history_number" ]]; then
+                        _hmm_command=${BASH_REMATCH[2]}
+                    elif [[ -n ${HISTIGNORE-} ]]; then
+                        # A duplicate and an excluded compound line can have the same first BASH_COMMAND; prefer privacy.
+                        _hmm_command=" $1"
+                    elif [[ ${BASH_REMATCH[2]} == *"$1"* ]]; then
+                        # A duplicate bash left out of history (ignoredups): the full line is the previous entry.
+                        _hmm_command=${BASH_REMATCH[2]}
+                    elif [[ ${HISTCONTROL-} == *ignorespace* || ${HISTCONTROL-} == *ignoreboth* ]]; then
+                        # Bash kept a leading-space command out of history; restore the space so hmm skips it too.
+                        _hmm_command=" $1"
+                    fi
+                    _hmm_history_number=${BASH_REMATCH[1]}
+                fi
+                _hmm_set_expanded "$_hmm_command"
+            fi
+            return "$prior_status"
+        }
+        # bash-preexec calls this before each command (PS0 sets the same state inline).
+        _hmm_bp_preexec() {
+            _hmm_pending=1
+            _hmm_directory=$PWD
+            if [[ -n ${EPOCHREALTIME-} ]]; then _hmm_t0=${EPOCHREALTIME/[.,]/}; else _hmm_t0=$(( (_hmm_epoch + SECONDS) * 1000000 )); fi
+            _hmm_set_expanded "$1"
+        }
+        _hmm_prompt() {
+            local status=$? codes=("${PIPESTATUS[@]}") ended=${EPOCHREALTIME:-$((_hmm_epoch + SECONDS))} entry keep=1
+            local IFS=$' \t\n'  # the hook's own splitting, whatever the user's IFS; joins with a space
+            ended=${ended/,/.}  # a comma-decimal locale must not reach hmm record
+            local pipe="${codes[*]}"
+            if [[ ${1-} == exit ]]; then
+                pipe=
+            elif [[ $_hmm_mode == bash-preexec ]]; then
+                if [[ ${BP_PIPESTATUS+x} ]]; then codes=("${BP_PIPESTATUS[@]}"); pipe="${codes[*]}"; else pipe=; fi
+            elif [[ $_hmm_mode == debug ]]; then
+                pipe=$_hmm_debug_pipe
+            fi
+            _hmm_armed=0
+            if [[ $_hmm_pending == 1 ]]; then
+                _hmm_pending=0
+                if [[ $_hmm_mode == ps0 && -n ${_hmm_expfile-} ]]; then
+                    _hmm_expanded=
+                    [[ -s $_hmm_expfile ]] && IFS= read -r _hmm_expanded < "$_hmm_expfile"
+                    : >| "$_hmm_expfile"
+                fi
+                if [[ $_hmm_mode != debug ]]; then
+                    printf -v _hmm_started '%d.%06d' $((_hmm_t0 / 1000000)) $((_hmm_t0 % 1000000))
+                    _hmm_history_command || keep=
+                fi
+                if [[ -n $keep ]]; then
+                    # Record in a detached process so the prompt never waits; at exit, finish first.
+                    if [[ -n ${HMM_SYNC-} || ${1-} == exit ]]; then
+                        _hmm_record "$status" "$ended" "$pipe"
+                    else
+                        ( _hmm_record "$status" "$ended" "$pipe" & )
+                    fi
+                fi
+            else
+                entry=$(HISTTIMEFORMAT= builtin history 1)
+                if [[ $entry =~ ^[[:space:]]*([0-9]+)[[:space:]] ]]; then
+                    _hmm_history_number=${BASH_REMATCH[1]}
+                fi
+            fi
+            return "$status"
+        }
+        _hmm_ready() { local status=$?; _hmm_armed=1; _hmm_directory=$PWD; return "$status"; }
+        # Runs _hmm_prompt first on exit, then whatever EXIT trap was there.
+        _hmm_exit_trap() {
+            local existing
+            existing=$(trap -p EXIT)
+            if [[ -n $existing ]]; then
+                eval "set -- $existing"
+                existing=$3
+            fi
+            trap '_hmm_prompt exit; [[ -z $_hmm_expfile ]] || rm -f -- "$_hmm_expfile"; [[ -z $_hmm_expdir ]] || rmdir -- "$_hmm_expdir";'"${existing:+ $existing}" EXIT
+        }
+        case $_hmm_mode in
+            bash-preexec)
+                precmd_functions=(_hmm_prompt "${precmd_functions[@]}")
+                preexec_functions+=(_hmm_bp_preexec)
+                _hmm_exit_trap
+                ;;
+            *)
+                if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then
+                    PROMPT_COMMAND=(_hmm_prompt "${PROMPT_COMMAND[@]}" _hmm_ready)
+                else
+                    PROMPT_COMMAND="_hmm_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}; _hmm_ready"
+                fi
+                if [[ $_hmm_mode == ps0 ]]; then
+                    # Arithmetic in a parameter expansion runs in this shell, so PS0 can set state before the command runs.
+                    if [[ -n ${EPOCHREALTIME-} ]]; then
+                        PS0+='${_hmm_nul:$((_hmm_pending=1,_hmm_t0=${EPOCHREALTIME/[.,]/},0)):0}'
+                    else
+                        PS0+='${_hmm_nul:$((_hmm_pending=1,_hmm_t0=(_hmm_epoch+SECONDS)*1000000,0)):0}'
+                    fi
+                    # Length 0, so nothing is printed; the function writes the expansion before the command runs.
+                    PS0+='${_hmm_nul:0:$(_hmm_ps0_alias; printf 0)}'
+                    _hmm_exit_trap
+                else
+                    trap '_hmm_preexec "$BASH_COMMAND" "$?"' DEBUG
+                    trap '_hmm_prompt exit' EXIT
+                fi
+                ;;
+        esac
+    fi
+fi
+"##
+
+priv const FISH_HOOKS: str = r##"# hmm: shell capture. Native history is left untouched. fish_should_add_to_history and private mode
+# exclusions are honored; pipeline statuses are recorded. Start times have whole-second precision.
+if not set -q _hmm_installed
+    set -g _hmm_installed 1
+    set -g _hmm_bin @BIN@
+    set -g _hmm_session $fish_pid-(date +%s)-(random)
+    set -gx HMM_SESSION $_hmm_session
+    set -g _hmm_pending 0
+    set -g _hmm_expanded
+    # A cheap pre-check; hmm record applies the full rule (`safe_expansion`). Nothing that runs code or redirects is sent.
+    function _hmm_safe
+        set -l s $argv[1]
+        set -l n (string length -- $s)
+        test $n -gt 0; and test $n -le 8192; or return 1
+        not string match -qr -- '[^ -~]|\$\(|`|[<>]' $s; or return 1
+        not string match -qr -- '(^|[ ({;&|"\'])[A-Za-z_][A-Za-z0-9_]*\\+?=' $s
+    end
+    # A generated alias function is one literal command forwarding $argv. Anything else, including abbreviations, is typed text.
+    function _hmm_alias_body
+        set -l name $argv[1]
+        functions -q -- $name; or return 0
+        set -l cmd
+        for line in (functions -- $name)
+            set -l trimmed (string trim -- $line)
+            if test -z "$trimmed"
+                continue
+            end
+            switch $trimmed
+                case '#*' 'function *' end
+                    continue
+            end
+            if test -n "$cmd"
+                return 0
+            end
+            set cmd $trimmed
+        end
+        set cmd (string trim -- (string replace -r -- ';$' '' $cmd))
+        # [$] is a literal dollar: fish single quotes do not treat backslash as an escape.
+        string match -qr -- '^[^ ].* [$]argv$' $cmd; or return 0
+        string replace -r -- ' [$]argv$' '' $cmd
+    end
+    function _hmm_set_expanded
+        set -g _hmm_expanded
+        set -l m (string match -r -- '^([A-Za-z_][A-Za-z0-9_]*)( .*)?$' $argv[1])
+        or return 0
+        set -l body (_hmm_alias_body $m[2])
+        test -n "$body"; or return 0
+        set -l suffix ""
+        test (count $m) -ge 3; and set suffix $m[3]
+        set -l expanded "$body$suffix"
+        _hmm_safe "$expanded"; or return 0
+        test "$expanded" != "$argv[1]"; or return 0
+        set -g _hmm_expanded $expanded
+    end
+    # Runs before each command: fish's private mode and fish_should_add_to_history keep a command out, as does hmm's own
+    # filter for a leading space. Abbreviations are already expanded in the buffer, so they are recorded as typed text.
+    function _hmm_preexec --on-event fish_preexec
+        set -g _hmm_pending 0
+        set -g _hmm_expanded
+        test -n "$fish_private_mode"; and return
+        if functions -q fish_should_add_to_history
+            fish_should_add_to_history "$argv[1]"; or return
+        end
+        set -g _hmm_command "$argv[1]"
+        set -g _hmm_directory $PWD
+        # Fish has no clock builtin, so start times are whole seconds; the duration is fish's own CMD_DURATION.
+        set -g _hmm_started (date +%s)
+        set -g _hmm_pending 1
+        _hmm_set_expanded "$argv[1]"
+    end
+    function _hmm_record
+        set -l exp ''
+        if _hmm_safe "$_hmm_expanded"
+            set exp $_hmm_expanded
+        end
+        set -l args record fish $_hmm_session $_hmm_directory $argv[1] "$argv[2]" $argv[3] $argv[4]
+        # Record in a disowned process so the prompt never waits. Fish runs a backgrounded block in the
+        # foreground, so the pipeline must end in an external command.
+        set -l report '"$0" "$@" || echo "hmm: command metadata was not saved." >&2'
+        if test -n "$HMM_SYNC"; or test "$argv[5]" = exit
+            builtin printf '%s\n%s\n' "$exp" "$_hmm_command" | command sh -c $report $_hmm_bin $args
+        else
+            builtin printf '%s\n%s\n' "$exp" "$_hmm_command" | command sh -c $report $_hmm_bin $args &
+            disown
+        end
+    end
+    function _hmm_postexec --on-event fish_postexec
+        set -l exit_code $status
+        set -l pipe $pipestatus
+        test "$_hmm_pending" = 1; or return
+        set -g _hmm_pending 0
+        # Fish has no hook that runs between `exit` and its postexec, so a command that exits is recorded here
+        # in the foreground.
+        set -l leaving
+        string match -qr -- '(^|[;&|\n])\s*exit(\s|;|$)' $_hmm_command; and set leaving exit
+        _hmm_record $exit_code "$pipe" $_hmm_started (math $_hmm_started + $CMD_DURATION / 1000) $leaving
+    end
+end
+"##

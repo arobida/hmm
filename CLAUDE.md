@@ -7,17 +7,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-blood check            # typecheck and ownership
-blood test             # all tests
-blood test -k greets   # tests whose name contains "greets"
-blood lint             # lints (--fix to apply); run after check and test pass
-blood run              # build and run the entry point
-blood build            # compile the binary to ./hmm (gitignored)
-blood show SYM         # source of a symbol (--callers lists its callers instead)
+blood check                # typecheck and ownership
+blood test                 # all unit tests
+blood test -k "filters"    # tests whose name contains the text
+blood lint                 # run after check and test pass; an unused `pub` item is a warning
+blood build -o hmm --release            # build the binary (gitignored)
+python3 tests/cli.py --binary ./hmm     # end-to-end command line tests
+python3 tests/shell_hooks.py --binary ./hmm   # real zsh, bash and fish sessions in pseudo-terminals
 ```
+
+Run `hmm` by hand only with a temporary `HOME`, `HMM_DB` and `HMM_CONFIG`, so that it does not touch real history.
 
 ## Architecture
 
-- `package.blood` is the manifest. Its `entry` is `hmm.main`, which is `main` in namespace `hmm` (`main.blood`). If you rename either one, update `entry`.
-- Functions declare effects with `needs { ... }` and errors with `fails { ... }`. Keep logic in pure functions such as `greet`, and keep I/O in `main`. Tests can then call the logic without a provided effect.
-- Tests are inline `test "name" { ... }` blocks next to the code.
+`docs/plan.md` is the plan: the Blood rules, the module layout, the phases and their results. Read it before you add a module.
+
+- `hmm` replaces the Rust tool in `~/Dev/Apps/smcli` and runs beside it. It only reads smcli data.
+- A command flows from a hook (`shell.blood`, text for each shell) to `hmm record` on stdin, through the pure rules in `record.blood`, to `store.blood`.
+- `cli.blood` parses arguments into an enum and has no effects. `main.blood` is the only place that provides `std.sys.Host`, and it turns every expected error into a message.
+- Every row passes `CaptureFilter` before it is stored, including imported rows. Secrets must never reach the database.
+- `bsqlite.Database` is linear: close it on every path. Open the database only through `open_store`, which retries when it is busy. Open a source for import only with `bsqlite.Database.open`, because `open_rw` changes the file.

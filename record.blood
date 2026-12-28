@@ -1,0 +1,468 @@
+namespace hmm
+
+/// The values a shell hook sends, unparsed. An empty string means "not sent".
+pub struct RawRun {
+    pub command: str
+    pub directory: str
+    pub exit_code: str
+    /// Epoch seconds, with `.` or `,` as the decimal mark. Empty means `now`.
+    pub started_at: str
+    pub ended_at: str
+    /// Space-separated exit codes, such as "0 1 0".
+    pub pipestatus: str
+    /// The alias expansion that ran.
+    pub expanded_command: str
+    pub session: str
+    pub user: str
+    pub host: str
+    pub shell: str
+    pub uuid: str
+    pub now: f64
+}
+
+pub enum RecordError {
+    BadPattern { option: str, pattern: str, why: str },
+}
+
+pub struct CaptureFilter {
+    priv secrets: Vec<regex.Matcher>
+    priv history: Vec<regex.Matcher>
+    priv directories: Vec<regex.Matcher>
+}
+
+/// Token shapes adapted from Atuin's default secrets filter.
+priv const SECRET_PATTERNS: [str; 10] = [
+    r#"AKIA[0-9A-Z]{16}"#,
+    r#"gh[pousr]_[A-Za-z0-9]{36}"#,
+    r#"github_pat_[A-Za-z0-9_]{82}"#,
+    r#"glpat-[A-Za-z0-9_-]{20}"#,
+    r#"xox[abposr]-[A-Za-z0-9-]{10,}"#,
+    r#"https://hooks\.slack\.com/services/\S+"#,
+    r#"[sr]k_live_[A-Za-z0-9]{24,}"#,
+    r#"AIza[0-9A-Za-z_-]{35}"#,
+    r#"npm_[A-Za-z0-9]{36}"#,
+    r#"sk-(ant|proj)-[A-Za-z0-9_-]{20,}"#,
+]
+
+/// `history` patterns match the command and its expansion; `directories` patterns match the directory.
+pub fn CaptureFilter.new(history: Vec<str>, directories: Vec<str>, secrets: bool) -> CaptureFilter fails { RecordError } {
+    let known: Vec<str> = []
+    if secrets {
+        for p in SECRET_PATTERNS {
+            known.push(p.clone())
+        }
+    }
+    CaptureFilter {
+        secrets: compile_all(known, "secretsFilter")?,
+        history: compile_all(history, "historyFilter")?,
+        directories: compile_all(directories, "cwdFilter")?,
+    }
+}
+
+priv fn compile_all(patterns: Vec<str>, option: str) -> Vec<regex.Matcher> fails { RecordError } {
+    let out: Vec<regex.Matcher> = []
+    for p in patterns {
+        let m = regex.Matcher.compile(p, regex.CompileOptions {}) catch {
+            e => fail RecordError.BadPattern { option: option.clone(), pattern: p.clone(), why: e.why.clone() },
+        }
+        out.push(move m)
+    }
+    out
+}
+
+priv fn matches_any(patterns: Vec<regex.Matcher>, text: str) -> bool {
+    for i in 0..patterns.len() {
+        if regex.is_match(patterns[i], text) {
+            return true
+        }
+    }
+    false
+}
+
+/// False for a leading space, a likely secret, or a filtered command or directory.
+pub fn CaptureFilter.allows(f: CaptureFilter, command: str, directory: str) -> bool {
+    !command.starts_with(" ") && !matches_any(f.secrets, command) && !matches_any(f.history, command) && !matches_any(f.directories, directory)
+}
+
+/// For display: each likely secret becomes `***`. A command that a history pattern matches keeps
+/// only its first word, because the pattern can match just the start of the sensitive text.
+pub fn CaptureFilter.mask(f: CaptureFilter, command: str) -> str {
+    let out = command.clone()
+    if matches_any(f.history, out) {
+        let first = words(out).get_cloned(0) ?? ""
+        out = "$first ***"
+    }
+    for i in 0..f.secrets.len() {
+        let spans = regex.find_all(f.secrets[i], out)
+        if spans.len() == 0 {
+            continue
+        }
+        let masked = ""
+        let from: u64 = 0
+        for j in 0..spans.len() {
+            masked.push(out[from..spans[j].lo].clone())
+            masked.push("***")
+            from = spans[j].hi
+        }
+        masked.push(out[from..out.len()].clone())
+        out = masked.clone()
+    }
+    out
+}
+
+/// None means the run is not recorded: the filter refuses it, or a value is invalid.
+pub fn record(raw: RawRun, filter: CaptureFilter) -> Option<Command> {
+    let shell_known = raw.shell == "bash" || raw.shell == "zsh" || raw.shell == "fish"
+    if !shell_known || raw.command.is_empty() || raw.session.is_empty() || !raw.directory.starts_with("/") || !is_event_id(raw.uuid) {
+        return .None
+    }
+    let exit_code = exit_status(raw.exit_code)?
+    let codes = words(raw.pipestatus)
+    if codes.len() > 256 {
+        return .None
+    }
+    let pipe = ""
+    for w in codes {
+        let code = exit_status(w)?
+        if !pipe.is_empty() {
+            pipe.push(" ")
+        }
+        std.text.push_i64(mut pipe, code)
+    }
+    let started_at = if raw.started_at.is_empty() { raw.now } else { epoch(raw.started_at)? }
+    let duration_ms: Option<i64> = .None
+    if !raw.ended_at.is_empty() {
+        let ms = (epoch(raw.ended_at)? - started_at) * 1000.0
+        // Adding a half and truncating rounds a positive value; a negative one is clamped to 0.
+        duration_ms = .Some(if ms > 0.0 { (ms + 0.5).to_i64() } else { 0 })
+    }
+    // An expansion the rule refuses is dropped, not the run.
+    let expanded: Option<str> = .None
+    if raw.expanded_command != raw.command && safe_expansion(raw.expanded_command) {
+        expanded = .Some(raw.expanded_command.clone())
+    }
+    if !filter.allows(raw.command, raw.directory) {
+        return .None
+    }
+    let ran = raw.command.clone()
+    if expanded is .Some(e) {
+        if !filter.allows(e, raw.directory) {
+            return .None
+        }
+        ran = e.clone()
+    }
+    .Some(Command {
+        uuid: raw.uuid.clone(),
+        session: Session { id: raw.session.clone(), user: raw.user.clone(), host: raw.host.clone(), shell: raw.shell.clone() },
+        started_at: started_at,
+        duration_ms: duration_ms,
+        directory: raw.directory.clone(),
+        command: raw.command.clone(),
+        exit_code: exit_code,
+        flags: .Some(std.text.join(command_flags(ran), " ")),
+        pipestatus: if pipe.is_empty() { .None } else { .Some(move pipe) },
+        expanded_command: move expanded,
+    })
+}
+
+priv fn exit_status(text: str) -> Option<i64> {
+    let code = std.num.parse_i64(text) catch {
+        std.Malformed {} => return .None,
+        std.Overflow {} => return .None,
+    }
+    if code < 0 || code > 255 {
+        return .None
+    }
+    .Some(code)
+}
+
+priv fn epoch(text: str) -> Option<f64> {
+    let t = std.num.parse_f64(text.replace(",", ".")) catch { std.Malformed {} => return .None }
+    // Both comparisons are false for NaN; the upper bound refuses infinity.
+    if t > 0.0 && t <= 100000000000.0 { .Some(t) } else { .None }
+}
+
+/// A lowercase UUID.
+priv fn is_event_id(text: str) -> bool {
+    if text.len() != 36 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b = text.byte(i)
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { is_digit(b) || (b >= 'a' && b <= 'f') }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '_'
+}
+
+priv fn all_name_bytes(text: str) -> bool {
+    for i in 0..text.len() {
+        if !is_name_byte(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// One string for each character.
+priv fn chars_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for c in text.chars() {
+        let width: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        out.push(text[at..at + width].clone())
+        at += width
+    }
+    out
+}
+
+/// Splits at Unicode white space, with no empty words.
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in chars_of(text) {
+        if c.trim().is_empty() {
+            if !word.is_empty() {
+                out.push(word.clone())
+                word = ""
+            }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() {
+        out.push(move word)
+    }
+    out
+}
+
+/// True when an alias expansion is plain enough to store: printable, one line, and with no
+/// substitution, redirection, background job or assignment.
+pub fn safe_expansion(text: str) -> bool {
+    if text.is_empty() || text.len() > 8192 || text.trim() != text {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < ' ' || b > '~' {
+            return false
+        }
+    }
+    if text.contains(r#"$("#) || text.contains("`") || text.contains("<") || text.contains(">") || text.replace("&&", "").contains("&") {
+        return false
+    }
+    let braces = text.split(r#"${"#)
+    for i in 1..braces.len() {
+        let parts = braces[i].split("}")
+        if parts.len() < 2 || parts[0].is_empty() || !all_name_bytes(parts[0]) {
+            return false
+        }
+    }
+    let spaced = text.replace("(", " ").replace("{", " ").replace(";", " ").replace("&", " ").replace("|", " ")
+    for w in words(spaced) {
+        if assigns_variable(w) {
+            return false
+        }
+    }
+    !text.starts_with("-")
+}
+
+priv fn assigns_variable(word: str) -> bool {
+    let from: u64 = 0
+    while from < word.len() && (word.byte(from) == '"' || word.byte(from) == '\'') {
+        from += 1
+    }
+    let parts = word[from..word.len()].clone().split("=")
+    if parts.len() < 2 {
+        return false
+    }
+    let name = parts[0].clone()
+    if name.ends_with("+") {
+        name = name[0..name.len() - 1].clone()
+    }
+    !name.is_empty() && !is_digit(name.byte(0)) && all_name_bytes(name)
+}
+
+/// Option names (`--amend`, `-m`) without their values. Lines `shell_words` refuses
+/// (pipes, substitutions) fall back to the words that start with `-`.
+pub fn command_flags(command: str) -> Vec<str> {
+    if shell_words(command) is .Some(parts) {
+        let first: u64 = 0
+        // Assignment prefixes are not executables.
+        while first < parts.len() && is_assignment_prefix(parts[first]) {
+            first += 1
+        }
+        if first < parts.len() {
+            return parsed_flags(parts, first)
+        }
+    }
+    let out: Vec<str> = []
+    for w in words(command) {
+        if w.starts_with("-") && w != "-" && w != "--" {
+            out.push(w.split("=")[0].clone())
+        }
+    }
+    out
+}
+
+priv fn is_assignment_prefix(word: str) -> bool {
+    let parts = word.split("=")
+    parts.len() > 1 && !parts[0].is_empty() && !is_digit(parts[0].byte(0)) && all_name_bytes(parts[0])
+}
+
+priv fn parsed_flags(parts: Vec<str>, main: u64) -> Vec<str> {
+    let path = parts[main].split("/")
+    let tool = parts[main].clone()
+    for p in path {
+        if !p.is_empty() {
+            tool = p.clone()
+        }
+    }
+    let out: Vec<str> = []
+    let subcommand = ""
+    let has_target = false
+    let options = true
+    let i = main + 1
+    while i < parts.len() {
+        let word = parts[i].clone()
+        if options && word == "--" {
+            options = false
+        } else if options && word.starts_with("-") && word != "-" {
+            if word.contains("=") {
+                out.push(word.split("=")[0].clone())
+            } else {
+                if takes_value(tool, subcommand, word) && i + 1 < parts.len() {
+                    i += 1
+                }
+                out.push(move word)
+            }
+        } else if options && subcommand.is_empty() && !has_target && is_subcommand(word) {
+            subcommand = move word
+        } else {
+            has_target = true
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_subcommand(word: str) -> bool {
+    if word.is_empty() || !is_alpha(word.byte(0)) {
+        return false
+    }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if !is_name_byte(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+// shortcut: value options for common tools only; use complete tool schemas for semantic parsing.
+priv fn value_options(key: str) -> str {
+    match key {
+        "git" => "-C -c --git-dir --work-tree",
+        "git commit" => "-m --message -F --file --author",
+        "docker" => "--context",
+        "docker build" => "-f --file -t --tag",
+        "docker run" => "--name -p --publish -v --volume -e --env",
+        "npm" => "--prefix --registry",
+        "cargo" => "--manifest-path --target --features -p --package",
+        "swift" => "-c --configuration --package-path --target --product --filter",
+        "kubectl" => "-n --namespace --context -f --filename -o --output",
+        "ls" => "-I --ignore",
+        "grep" => "-e --regexp -f --file -A -B -C",
+        _ => "",
+    }
+}
+
+priv fn takes_value(tool: str, subcommand: str, flag: str) -> bool {
+    for key in [tool.clone(), "$tool $subcommand"] {
+        for option in value_options(key).split(" ") {
+            if option == flag {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Tokenizes without executing or expanding anything. None for compound shell syntax.
+priv fn shell_words(command: str) -> Option<Vec<str>> {
+    let cs = chars_of(command)
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote = ""
+    let i: u64 = 0
+    while i < cs.len() {
+        let c = cs[i].clone()
+        if quote == "'" {
+            if c == "'" {
+                quote = ""
+            } else {
+                word.push(c)
+            }
+        } else if c == "\\" {
+            i += 1
+            if i >= cs.len() {
+                return .None
+            }
+            let next = cs[i].clone()
+            if next != "\n" {
+                if quote == "\"" && next != r#"$"# && next != "`" && next != "\"" && next != "\\" {
+                    word.push("\\")
+                }
+                word.push(next)
+            }
+            started = true
+        } else if c == "`" || (c == r#"$"# && i + 1 < cs.len() && (cs[i + 1] == "(" || (quote.is_empty() && (cs[i + 1] == "'" || cs[i + 1] == "\"")))) {
+            return .None
+        } else if !quote.is_empty() {
+            if c == quote {
+                quote = ""
+            } else {
+                word.push(c)
+            }
+        } else if c == "'" || c == "\"" {
+            quote = move c
+            started = true
+        } else if "|&;<>\n(){}".contains(c) {
+            return .None
+        } else if c.trim().is_empty() {
+            if started {
+                out.push(word.clone())
+                word = ""
+                started = false
+            }
+        } else if c == "#" && !started {
+            break
+        } else {
+            word.push(c)
+            started = true
+        }
+        i += 1
+    }
+    if !quote.is_empty() {
+        return .None
+    }
+    if started {
+        out.push(move word)
+    }
+    .Some(move out)
+}
