@@ -27,9 +27,27 @@ Tested on 2026-12-28 with Blood 0.0.26, in a scratch package.
 | Can `bsqlite` read the history? | Yes. One query on a copy of 22,838 commands gave the same row count as `sqlite3`. |
 | Can several shells write at once? | Only with a retry. `Database.open_rw` fails with `Busy` before `set_busy_timeout` can apply. A bounded retry (5 ms, 500 tries) kept all rows in 12 of 12 trials with four writers. |
 | Does `m2v-bd` load the smcli model? | Yes. `blink-shell` encodes one phrase in 17 ms, process start included. |
-| Do `m2v_bd` v0.1.3 and `vicinity` v0.11.0 work as Git dependencies? | They lock together, and a small `vicinity` test passes. `m2v_bd` was not called as a library. `vicinity` needs an FFI grant for `blas.cblas`. |
+| Do `m2v_bd` v0.1.3 and `vicinity` v0.11.0 work as Git dependencies? | Yes. `vicinity` is no longer planned; see the search method. |
 
-Not tested: `tui`, `walk`, `watch`, `git`, `mcp`, and a read of the live smcli database during a write. The package index marks `git` and `mcp` as early.
+Not tested: `watch`, `git` and `mcp`. The package index marks `git` and `mcp` as early.
+
+### Phase 0 results
+
+- **0.1 Inline picker: works.** Tested in a pseudo-terminal under `x=$(...)` in zsh at 80x24 and 40x12. The value, exit code, terminal settings and scrollback are correct, and the alternate screen is never used.
+  - `tui.open_host` only uses file descriptors 0 and 1. Open `/dev/tty` and call `terminal.host_open_fds(fd, fd, terminal.HostOptions { inline: N, .. })`.
+  - `Host.close` leaves the inline rows on screen. Read `host.inline_rows()` before the close, then erase that many rows.
+  - Set `tui.Theme { depth }`; the default theme paints a background.
+  - Not tested: resize, SIGTERM, terminals with fewer rows than the picker.
+- **0.2 Read during writes: works.** 1,800 reads during about 4,000 inserts: no count went backwards, no error. Import must use `bsqlite.Database.open`. `open_rw` checkpoints the source and removes its `-wal` file.
+- **0.3 File walk.** `walk` lists a 308-path project in 2 ms and `~/Dev` (151,180 paths) in 1.9 s. The first 200,000 entries of `~` take 3 to 3.6 s. `fuzzy` matches 151,180 paths in 13 ms. So the picker must draw results while the walk runs. `rg` searches the two sample repositories in 20 to 26 ms.
+- **0.4 smcli baseline.** 10,000 synthetic rows, 20 samples, service off, median (p95) in ms:
+
+  | record | suggest | search | picker start | zsh hook, async | bash hook, async |
+  |---|---|---|---|---|---|
+  | 9.8 (13.8) | 20.8 (21.7) | 45.1 (47.1) | 54.9 (64.9) | 1.8 (3.4) | 7.0 (7.3) |
+
+  Search here is keyword matching, because smcli needs its service for semantic search.
+- **0.5 `m2v_bd` as a library: works.** Ten phrases match the binary exactly. The model loads in 15 to 46 ms, and a phrase then encodes in microseconds.
 
 ## Replace the Rust dependencies
 
@@ -37,7 +55,7 @@ Not tested: `tui`, `walk`, `watch`, `git`, `mcp`, and a read of the live smcli d
 |---|---|
 | `rusqlite` | `bsqlite` |
 | `model2vec-rs` | `m2v_bd` |
-| `taladb` (vector and text index) | Vectors in `bsqlite`, exact scan first; `vicinity` if the scan is too slow |
+| `taladb` (vector and text index) | The `themble` search method: exact scan of cached vectors, no vector database |
 | `nucleo-matcher` | `fuzzy` |
 | `ratatui`, `crossterm` | `tui`, `terminal` |
 | `ignore` | `walk` |
@@ -48,6 +66,20 @@ Not tested: `tui`, `walk`, `watch`, `git`, `mcp`, and a read of the live smcli d
 | `regex` | `regex` |
 | `blake3` | `std.hash` |
 | `uuid` | Small local function; no package was found |
+
+## Search method: the same as themble
+
+`hmm` replaces `taladb` with the method in `~/Dev/Projects/mini-ai/themble` (`search.blood`, `search_rank.blood`, `index.blood`, `models.blood`).
+
+1. **Two retrievers, both from `m2v_bd`.** Dense vectors with `blink-shell` (cosine), and learned sparse vectors with `minishlab/shimmer` (dot product). `themble` uses `blink-code-16M-int8` as its dense model; `hmm` keeps the shell model.
+2. **Exact scan** over all unique commands. There is no approximate index and no database for vectors.
+3. **Cache by content hash**, one cache per model. Only new text is encoded.
+4. **Fusion** with Reciprocal Rank Fusion. Literal queries such as `git reset --soft` give the sparse list more weight.
+5. **Rerank** with shell signals (directory, recency, exit code, project) in place of the code signals in `themble`.
+
+Copy the parts that are needed. `themble` is not a dependency, because it brings tree-sitter and its grammars.
+
+`shimmer` is downloaded once with `curl` unless it is already in the `m2v-bd` cache. Without it, search uses the dense model and keywords.
 
 ## Interface: Evangelion UI, inline
 
@@ -130,8 +162,8 @@ Bash needs the most care: it has three hook modes (bash-preexec, PS0 and the DEB
 
 | Task | Done when |
 |---|---|
-| 3.1 `embed`: load the model, encode, store vectors with a model ID | Another model never reuses old vectors |
-| 3.2 Exact vector scan combined with keyword rank | The scenarios in `semantic-search` and the cases in `smcli-search/tests/ranking.rs` pass |
+| 3.1 `embed`: load both models, encode, cache rows by content hash and model | Another model never reuses old vectors; unchanged commands are not encoded again |
+| 3.2 Dense and sparse scans, rank fusion, shell rerank | The scenarios in `semantic-search` and the cases in `smcli-search/tests/ranking.rs` pass |
 | 3.3 Incremental sync, `reindex`, `indexes --prune`, `health` | A new command is found by search without a full reindex |
 | 3.4 Keyword fallback when no model is available | Search still works and says why |
 
@@ -162,7 +194,7 @@ Extends the current `@@` feature.
 
 | Task | Done when |
 |---|---|
-| 6.1 `files`: scope, directory or file mode, `ignoreFile` | The scenarios in `file-picker-scope` pass |
+| 6.1 `files`: scope, directory or file mode, `ignoreFile`, results shown while the walk runs | The scenarios in `file-picker-scope` pass |
 | 6.2 `@` path completion and Ctrl-E path editing | The scenarios in `path-completion` pass |
 | 6.3 Content search (Ctrl-G) | Results match `rg` on a fixture repository |
 | 6.4 Search from `~`, breadth first | Covers the open smcli change `home-file-search` |
@@ -196,8 +228,8 @@ Inline app on the phase 5 picker and `theme`, with more rows than the picker. Vi
 | ID | Question | Default | Decide |
 |---|---|---|---|
 | D1 | Is a background service needed? smcli uses one for warm suggestions, the loaded model and live file indexes. | No service | After phase 3, and again after 6.1, from measured latency |
-| D2 | How does content search work without `fff`? | Scan with `walk`; call an installed `rg` if the scan is too slow | After 0.3 |
-| D3 | Is an approximate vector index needed? | No, exact scan | After 3.2 |
+| D2 | How does content search work without `fff`? | Decided: call `rg` when it is installed, else scan with `walk` | Done |
+| D3 | Is an approximate vector index needed? | Decided: no, use the `themble` method | Done |
 | D4 | Does workflow scheduling use the OS scheduler or an `hmm` process? | OS scheduler | Before 7.5 |
 
 ## Left out on purpose
