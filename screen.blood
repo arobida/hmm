@@ -24,9 +24,13 @@ pub enum ScreenEnd {
     NoTerminal
 }
 
+/// Ctrl+Enter is its own key only with Kitty's "disambiguate" flag, which the host does not set for
+/// inline rows. A terminal without the protocol ignores both sequences.
+priv const SCREEN_KEYS_ON: str = "\x1b[>1u"
+
 /// Back to the saved top left of the inline rows, and erase from there down. The host's own
 /// inline teardown leaves the rows on screen and ends below them.
-priv const SCREEN_ERASE: str = "\x1b8\x1b[0m\r\x1b[J"
+priv const SCREEN_ERASE: str = "\x1b[<u\x1b8\x1b[0m\r\x1b[J"
 /// The exit cleanup property that `terminal` keeps its inline teardown in, which this replaces.
 priv const SCREEN_INLINE_PROP: i32 = 4
 priv const SCREEN_BEAT_MS: u64 = 125
@@ -99,6 +103,7 @@ priv fn screen_session<S, M: std.Storable>(mut state: S, rows: u16, view: (S) ->
         return .NoTerminal
     }
     screen_erase_on_exit(fd)
+    let _sent: Option<()> = try std.os.write_raw_all(fd, std.bytes.of_str(SCREEN_KEYS_ON).view_of())
     let start = host.now()
     let scratch: [u8; 4096] = [0; 4096]
     let events: Vec<terminal.Event> = []

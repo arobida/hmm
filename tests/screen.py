@@ -326,7 +326,7 @@ def check_end(term, rc, value="", name=""):
 def build(work):
     src = os.path.join(work, "pkg")
     os.makedirs(src)
-    for name in ("theme.blood", "screen.blood"):
+    for name in ("theme.blood", "theme_color.blood", "theme_path.blood", "screen.blood"):
         shutil.copy(os.path.join(ROOT, name), src)
     open(os.path.join(src, "package.blood"), "w").write(PACKAGE)
     open(os.path.join(src, "main.blood"), "w").write(DEMO)

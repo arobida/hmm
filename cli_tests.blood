@@ -86,3 +86,11 @@ test "search options" {
         assert refused
     }
 }
+
+test "cli: the files screens and @ completion" {
+    assert parse_args(["pick", "--files"])? == Action.Pick { mode: "files", query: "" }
+    assert parse_args(["pick", "--grep", "--", "-x"])? == Action.Pick { mode: "grep", query: "-x" }
+    assert parse_args(["complete", "--word", "@--help", "--limit", "2"])? == Action.Complete { word: "@--help", limit: 2 }
+    assert refused(["complete", "@x"])
+    assert refused(["pick", "--files", "--grep"])
+}

@@ -248,7 +248,7 @@ Task 4.6 changed the ranking. The correct entries for each question were written
 
 - 5.0 to 5.3 are done: 51 picker cases pass in real shells. The first frame takes 22 ms with 22,838 rows (smcli: 55 ms). Search by meaning takes 119 ms the first time and 83 ms after that.
 - All keys are off by default. `hmm init --keys` turns them on, and keys that another tool bound are kept.
-- Open: command coloring and `LS_COLORS` (5.4), and the command menu (5.5).
+- 5.4 and 5.5 are done: command colors, `LS_COLORS` for file rows when switched on, and the menu for `hmm` alone. 108 picker cases pass.
 
 ### Phase 6: files and content search
 
@@ -262,7 +262,8 @@ Task 4.6 changed the ranking. The correct entries for each question were written
 #### Phase 6 results so far
 
 - The engine for files, `@` completion and content search is done. The first results of `~/Dev` appear in 10 ms, a full listing takes 2.3 s, and ranking 150,000 paths takes 2 to 14 ms.
-- Open: the files and content screens in the picker, Ctrl-T, Ctrl-G and Ctrl-E.
+- The files and content screens, Ctrl-T, Ctrl-G, Ctrl-E and `@` completion are done. The first rows of a 50,000-file tree appear in 16 to 63 ms, depending on the shell.
+- `rg` runs in batches of 256 files, and a search stops between batches.
 - Differences: content search is literal, and the `fff` query filters (`*.rs`, `!x`, `git:`) are missing. Names that are not UTF-8 are not offered.
 
 ### Phase 7: agents and workflows
@@ -275,9 +276,16 @@ Task 4.6 changed the ranking. The correct entries for each question were written
 | 7.4 Chain steps | A failed step stops the chain and reports its exit code |
 | 7.5 Schedule a workflow | Only the user can create one, and each run is logged |
 
+#### Phase 7 results
+
+- `hmm mcp` and `hmm workflow` are done, with 8 and 11 end-to-end tests.
+- Agent access is off by default (`agentAccess`). All four tools are read-only and apply the current capture filter to every row. `project_context` does not run Git for an agent.
+- A workflow value is quoted for the shell. A step that runs its text again (`ssh host {{x}}`, `declare -i`) can still execute a value.
+- D4: schedules use launchd on macOS and systemd timers on Linux. No real job was loaded in a test.
+
 ### Phase 8: terminal workspace
 
-Inline app on the phase 5 picker and `theme`, with more rows than the picker. Views in order: projects, sessions, files, Git. Each view ships alone. Write a short design with key bindings before the first view.
+Inline app on the phase 5 picker and `theme`, with more rows than the picker. Views in order: projects, sessions, files, Git. Each view ships alone. The design is in `docs/workspace.md`.
 
 ### Phase 9: switch
 

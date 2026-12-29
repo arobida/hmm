@@ -982,6 +982,11 @@ priv fn dispatch_flow(args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, 
 pub fn workflow_command(args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError, RecordError, bsqlite.Error, StoreError } {
     dispatch_flow(args, terminal) catch {
         WorkflowError { message } => {
+            // The usage has line breaks of its own; any other message can quote stored text.
+            if message == USAGE {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
             std.sys.Stdio.eprintln("hmm: ${escape_controls(message)}")
             1
         },

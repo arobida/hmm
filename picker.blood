@@ -13,6 +13,8 @@ pub enum PickMode {
     History
     Suggest
     Examples
+    Files
+    Grep
 }
 
 /// One row: a command of the history, or an example.
@@ -30,6 +32,8 @@ pub struct PickRow {
     pub failed: bool = false
     /// Shown below the list for the cursor row.
     pub note: str = ""
+    /// The line of a content match.
+    pub line: u64 = 0
 }
 
 /// Work for the background task.
@@ -37,6 +41,8 @@ pub enum PickWant {
     Suggest,
     Meaning { query: str },
     Examples { query: str, all: bool },
+    /// For the files task.
+    Files(FileWant),
 }
 
 /// What the background task found.
@@ -46,6 +52,8 @@ pub enum PickNews {
     Meaning { query: str, rows: Vec<PickRow>, note: str },
     Examples { query: str, all: bool, rows: Vec<PickRow>, note: str },
     Failed { note: str },
+    /// Rows of the files or content screen. `append` adds them to the rows of the same generation.
+    Files { generation: u64, rows: Vec<PickRow>, append: bool, listed: u64, truncated: bool, done: bool, note: str },
 }
 
 pub struct Picker {
@@ -72,6 +80,13 @@ pub struct Picker {
     home: str = ""
     now: f64 = 0.0
     pub wants: Vec<PickWant> = []
+    pub files: FileState = FileState {}
+    /// The queries of the history, files and content screens.
+    queries: Vec<str> = ["", "", ""]
+    /// Ctrl-E: the chosen command goes on to path editing.
+    edit: bool = false
+    /// Ctrl+Enter: go to the chosen folder.
+    jump: bool = false
 }
 
 /// The chosen row, and what to store about it.
@@ -82,6 +97,10 @@ pub struct Picked {
     pub query: str
     /// The meaning search gave the row.
     pub semantic: bool
+    /// The folder that `key` is relative to, on the files and content screens.
+    pub scope: str = ""
+    pub edit: bool = false
+    pub jump: bool = false
 }
 
 pub fn pick_row(key: str, directory: str, at: f64, exit_code: i64) -> PickRow {
@@ -136,23 +155,25 @@ pub fn record_pick(mut db: bsqlite.Database, picked: Picked, directory: str, fil
 // ---- state ----
 
 /// The list that the current mode filters.
-priv fn Picker.list_len(p: Picker) -> u64 {
+fn Picker.list_len(p: Picker) -> u64 {
     match p.mode {
         .History => if p.meant { p.meaning.len() } else { p.history.len() },
         .Suggest => p.suggested.len(),
         .Examples => p.examples.len(),
+        .Files | .Grep => p.files.rows.len(),
     }
 }
 
-priv fn Picker.row(p: Picker, at: u64) -> view PickRow {
+fn Picker.row(p: Picker, at: u64) -> view PickRow {
     match p.mode {
         .History => if p.meant { p.meaning[at] } else { p.history[at] },
         .Suggest => p.suggested[at],
         .Examples => p.examples[at],
+        .Files | .Grep => p.files.rows[at],
     }
 }
 
-priv fn query_words(query: str) -> Vec<str> {
+fn query_words(query: str) -> Vec<str> {
     std.text.split_whitespace(std.text.ascii_lower_str(query))
 }
 
@@ -176,14 +197,14 @@ pub fn Picker.selected(p: Picker) -> Option<view PickRow> {
 
 
 /// The key of the cursor row, when the user has moved from the top.
-priv fn Picker.held(p: Picker) -> Option<str> {
+fn Picker.held(p: Picker) -> Option<str> {
     if p.cursor == 0 { return .None }
     let .Some(row) = p.selected() else { return .None }
     .Some(row.key.clone())
 }
 
 /// Puts the cursor back on the row it was on before new results arrived.
-priv fn Picker.hold(mut p: Picker, held: Option<str>) {
+fn Picker.hold(mut p: Picker, held: Option<str>) {
     p.refilter()
     let .Some(key) = held else { return }
     for i in 0..p.shown.len() {
@@ -224,6 +245,7 @@ pub fn Picker.receive(mut p: Picker, move news: PickNews) {
             p.waiting = false
             p.complete = true
         },
+        .Files { generation, rows, append, listed, truncated, done, note } => p.take_files(generation, move rows, append, listed, truncated, done, note),
     }
     p.hold(held)
 }
@@ -240,20 +262,22 @@ pub fn Picker.enter(mut p: Picker, mode: PickMode) {
         p.wants.push(.Suggest)
     }
     if mode == .Examples { p.ask_examples() }
+    if mode == .Files || mode == .Grep { p.restart() }
     p.refilter()
 }
 
-priv fn Picker.ask_examples(mut p: Picker) {
+fn Picker.ask_examples(mut p: Picker) {
     p.waiting = true
     p.wants.push(.Examples { query: p.query.clone(), all: p.all })
 }
 
-priv fn Picker.edited(mut p: Picker) {
+fn Picker.edited(mut p: Picker) {
     p.cursor = 0
     p.status = ""
     p.meant = false
     if p.mode == .History { p.waiting = false }
     if p.mode == .Examples { p.ask_examples() }
+    if p.mode == .Files || p.mode == .Grep { p.ask_files() }
     p.refilter()
 }
 
@@ -273,7 +297,10 @@ priv fn Picker.erase(mut p: Picker) {
 /// The chosen text, or .None without a row.
 pub fn Picker.choose(p: Picker) -> Option<Picked> {
     let .Some(row) = p.selected() else { return .None }
-    .Some(Picked { mode: p.mode, text: row.insert.clone(), key: row.key.clone(), query: p.query.clone(), semantic: p.meant })
+    if p.mode == .Files || p.mode == .Grep {
+        return .Some(Picked { mode: p.mode, text: row.insert.clone(), key: row.insert.clone(), query: p.query.clone(), semantic: false, scope: p.files.scope.clone(), jump: p.jump })
+    }
+    .Some(Picked { mode: p.mode, text: row.insert.clone(), key: row.key.clone(), query: p.query.clone(), semantic: p.meant, edit: p.edit })
 }
 
 /// One key or paste. Ctrl-C is handled by the screen.
@@ -285,6 +312,8 @@ pub fn Picker.key(mut p: Picker, event: terminal.Event) -> Flow {
     let count = p.shown.len()
     let page = list_rows(PICK_ROWS.to_u64())
     if code == terminal.KEY_ESCAPE || (ctrl && code == 'd') { return .Cancel }
+    p.files.accepting = false
+    if p.file_key(code, mods) is .Some(flow) { return flow }
     if code == terminal.KEY_ENTER { return if count == 0 { .Cancel } else { .Done } }
     if code == terminal.KEY_UP {
         if p.cursor > 0 { p.cursor -= 1 }
@@ -300,8 +329,8 @@ pub fn Picker.key(mut p: Picker, event: terminal.Event) -> Flow {
         p.query = ""
         p.edited()
     } else if ctrl && code == 'r' {
-        p.enter(if p.mode == .History { .Suggest } else { .History })
-    } else if ctrl && code == 'o' {
+        if p.mode == .Files || p.mode == .Grep { p.switch(.History) } else { p.enter(if p.mode == .History { .Suggest } else { .History }) }
+    } else if ctrl && code == 'o' && p.mode != .Files && p.mode != .Grep {
         p.enter(if p.mode == .Examples { .History } else { .Examples })
     } else if ctrl && code == 'a' && p.mode == .Examples && p.program.is_some() {
         p.all = !p.all
@@ -322,7 +351,7 @@ pub fn Picker.key(mut p: Picker, event: terminal.Event) -> Flow {
     .Stay
 }
 
-priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+fn push_utf8(mut out: Vec<u8>, c: u32) {
     if c < 0x80 {
         out.push(c.to_u8())
         return
@@ -373,6 +402,7 @@ priv fn marks(lower: str, words: [str]) -> Vec<(u64, u64)> {
 }
 
 pub fn pick_view(p: Picker) -> Panel {
+    if p.mode == .Files || p.mode == .Grep { return file_view(p) }
     let words = if p.mode == .Examples || p.meant { [] } else { query_words(p.query) }
     // The frame scrolls inside these rows exactly as it would inside the whole list.
     let start = if p.cursor > PICK_ROWS.to_u64() { p.cursor - PICK_ROWS.to_u64() } else { 0 }
@@ -384,7 +414,18 @@ pub fn pick_view(p: Picker) -> Panel {
         if row.at > 0.0 {
             detail = "${age_text(p.now - row.at)}  ${short_directory(row.directory, p.home)}"
         }
-        items.push(Item { text: row.label.clone(), detail: move detail, matches: marks(row.lower, words.view_of()), mark: if row.failed { "x" } else { " " } })
+        // The description of an example, cut to what the command leaves free. The note line shows
+        // it in full for the cursor row.
+        let described = p.mode == .Examples && row.at == 0.0 && row.label.starts_with("TLDR") || p.mode == .Examples && row.label.starts_with("CHEAT")
+        if described {
+            // The command already names the program that the note starts with.
+            detail = row.note.clone()
+            let colon = try row.note.find(": ")
+            if colon is .Ok(at) { detail = row.note[at + 2..row.note.len()].clone() }
+        }
+        // An example row starts with its source, which is not part of the command.
+        let code: u64 = if p.mode == .Examples { 8 } else { 0 }
+        items.push(Item { text: row.label.clone(), detail: move detail, matches: marks(row.lower, words.view_of()), mark: if row.failed { "x" } else { " " }, code: .Some(code), trim: described })
     }
     let note = p.status.clone()
     if note.is_empty() && p.selected() is .Some(row) { note = row.note.clone() }
@@ -401,6 +442,11 @@ pub fn pick_view(p: Picker) -> Panel {
     hints.push(Hint { key: "^R", label: if p.mode == .History { "suggest" } else { "history" } })
     if p.mode != .Examples { hints.push(Hint { key: "^O", label: "examples" }) }
     hints.push(Hint { key: "ESC", label: "cancel" })
+    if p.mode != .Examples {
+        if p.files.ctrl_t { hints.push(Hint { key: "^T", label: "files" }) }
+        if p.files.ctrl_g { hints.push(Hint { key: "^G", label: "content" }) }
+        hints.push(Hint { key: "^E", label: "paths" })
+    }
     Panel {
         title: if p.meant { "meaning" } else if p.mode == .History { "history" } else if p.mode == .Suggest { "suggest" } else { "examples" },
         japanese: if p.mode == .History { "履歴" } else if p.mode == .Suggest { "提案" } else { "用例" },
@@ -418,6 +464,18 @@ pub fn pick_view(p: Picker) -> Panel {
 }
 
 // ---- examples ----
+
+// History rows go where `history_places` says; a row without a clear match is left out.
+priv fn place_history(move shown: Vec<PickRow>, move mine: Vec<PickRow>, move places: Vec<Option<u64>>) -> Vec<PickRow> {
+    let out: Vec<PickRow> = []
+    for at in 0..=shown.len() {
+        for i in 0..std.num.min(mine.len(), places.len()) {
+            if places[i] is .Some(place) && std.num.min(place, shown.len()) == at { out.push(mine[i].clone()) }
+        }
+        if at < shown.len() { out.push(shown[at].clone()) }
+    }
+    out
+}
 
 priv fn example_source(source: str) -> str { if source == "tldr" { "TLDR    " } else { "CHEAT   " } }
 
@@ -505,6 +563,9 @@ pub struct PickSetup {
     pub now: f64
     /// The words before `@@`, or the line before the cursor for Ctrl-O.
     pub line: str = ""
+    pub home: str = ""
+    /// The text of the config's `ignoreFile`.
+    pub user_ignore: str = ""
 }
 
 priv fn suggested_rows(setup: PickSetup, history: Vec<PickRow>) -> Vec<PickRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
@@ -594,7 +655,15 @@ priv fn find_examples(setup: PickSetup, set: Examples, engine: Engine, history: 
         note = "no examples for ${program ?? ""}; Ctrl-A searches all installed"
     }
     let mine = if query.trim().is_empty() { [] } else { meaning_rows(setup, engine, history, query, program, 3)? }
-    .Examples { query: query.clone(), all, rows: example_rows(set.corpus, hits.view_of(), mine, context.leading), note: move note }
+    let commands: Vec<str> = []
+    for row in mine { commands.push(row.insert.clone()) }
+    let places: Vec<Option<u64>> = []
+    for i in 0..set.dense.len() {
+        places = history_places(set.corpus, set.dense[i].encoder, query, hits.view_of(), commands.view_of())
+    }
+    let shown = example_rows(set.corpus, hits.view_of(), [], context.leading)
+    let formatted = example_rows(set.corpus, [], mine, context.leading)
+    .Examples { query: query.clone(), all, rows: place_history(move shown, move formatted, move places), note: move note }
 }
 
 priv fn send(inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker, move news: PickNews) needs { terminal.TermWakeSys } {
@@ -629,6 +698,7 @@ priv fn answer(setup: PickSetup, mut held: PickModels, history: Vec<PickRow>, wa
             find_examples(setup, held.sets[0], held.engines[0], history, query, all)?
         },
         .Suggest => .Suggested { rows: [] },
+        .Files(_) => .Suggested { rows: [] },
     }
 }
 
@@ -664,11 +734,14 @@ priv fn reply(setup: PickSetup, mut held: PickModels, history: Vec<PickRow>, wan
 // ---- entry ----
 
 /// Draws the picker until the user chooses or cancels. `first` holds the newest rows.
-pub fn run_pick(setup: PickSetup, mode: PickMode, query: str, move first: Vec<PickRow>, home: str) -> (ScreenEnd, Option<Picked>) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+pub fn run_pick(setup: PickSetup, mode: PickMode, query: str, move first: Vec<PickRow>, move files: FileState) -> (ScreenEnd, Option<Picked>) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
     let context = line_context(setup.line)
-    let picker = Picker { query: query.clone(), history: move first, program: context.program.clone(), all: context.program.is_none(), leading: context.leading.clone(), home: home.clone(), now: setup.now }
+    let picker = Picker { query: query.clone(), history: move first, program: context.program.clone(), all: context.program.is_none(), leading: context.leading.clone(), home: setup.home.clone(), now: setup.now, files: move files }
+    picker.queries[query_slot(mode)] = query.clone()
+    picker.mode = mode
     picker.enter(mode)
     let asks: std.sync.Channel<PickWant> = std.sync.Channel.new(0)
+    let file_asks: std.sync.Channel<FileWant> = std.sync.Channel.new(0)
     let inbox = std.sync.Shared.new_mutex<Vec<PickNews>>([])
     defer std.sync.Shared.release_mutex(move inbox)
     let closing = std.sync.Atomic.new(false)
@@ -682,20 +755,28 @@ pub fn run_pick(setup: PickSetup, mode: PickMode, query: str, move first: Vec<Pi
             defer std.sync.Shared.release_mutex(move news)
             pick_worker(setup, asks, closing, news, waker)
         }
-        forward(mut picker, asks)
+        let files_task = fork {
+            let news = inbox.share()
+            defer std.sync.Shared.release_mutex(move news)
+            files_worker(setup, file_asks, closing, news, waker)
+        }
+        forward(mut picker, asks, file_asks)
         let end = run_screen(mut picker, PICK_ROWS, { p => pick_view(p) }, { mut p, move i => {
             let flow = pick_handle(mut p, move i)
-            forward(mut p, asks)
+            forward(mut p, asks, file_asks)
             flow
         } }, inbox, wake)
         if end == .Done { chosen = picker.choose() }
         closing.store(true, std.sync.Ordering.Release)
         std.sync.Channel.close(asks)
+        std.sync.Channel.close(file_asks)
         std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move files_task)
         end
     }
     // What is still queued is no longer wanted.
     std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move file_asks)
     (end, move chosen)
 }
 
@@ -704,14 +785,17 @@ priv fn pick_handle(mut p: Picker, move input: Input<PickNews>) -> Flow {
         .Term(event) => p.key(event),
         .Data(news) => {
             p.receive(move news)
-            .Stay
+            p.accepted()
         },
     }
 }
 
-priv fn forward(mut p: Picker, asks: std.sync.Channel<PickWant>) {
+priv fn forward(mut p: Picker, asks: std.sync.Channel<PickWant>, file_asks: std.sync.Channel<FileWant>) {
     for want in move std.mem.take(mut p.wants) {
         // Closed only after the screen ends, when nothing is asked any more.
-        let _ = asks.try_send(move want)
+        match move want {
+            .Files(files) => { let _ = file_asks.try_send(move files) },
+            other => { let _ = asks.try_send(move other) },
+        }
     }
 }

@@ -364,16 +364,6 @@ priv fn file_boost(ranking: FileRanking, path: str) -> f64 {
     if boost > 3.0 { 3.0 } else { boost }
 }
 
-/// The last component, with a folder's `/`.
-priv fn file_name_start(path: str) -> u64 {
-    let i = if path.is_empty() { 0 } else { path.len() - 1 }
-    while i > 0 {
-        if path.byte(i - 1) == '/' { return i }
-        i -= 1
-    }
-    0
-}
-
 priv fn score_before(a: FileScore, b: FileScore) -> bool {
     if a.score != b.score { return a.score > b.score }
     if a.path.len() != b.path.len() { return a.path.len() < b.path.len() }
@@ -514,41 +504,6 @@ pub fn home_relative(path: str, home: str) -> str {
         return escape_controls(shown)
     }
     escape_controls(path)
-}
-
-priv fn start_that_fits(text: str, width: u64) -> str {
-    let used: u64 = 0
-    let end: u64 = 0
-    for c in text.chars() {
-        let w = ui.tokens.scalar_width(c)
-        if used + w > width { break }
-        used += w
-        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
-    }
-    text[0..end].clone()
-}
-
-/// A row's path in `room` cells, safe to draw: the middle becomes `…` and the last component stays whole when
-/// it can. For display only.
-pub fn shorten_path(path: str, room: u64) -> str {
-    if room == 0 { return "" }
-    let safe = escape_controls(path)
-    if text_width(safe) <= room { return safe }
-    let start = file_name_start(safe)
-    let end = if safe.ends_with("/") { safe.len() - 1 } else { safe.len() }
-    let file = safe[start..end].clone()
-    let slash = safe[end..path.len()].clone()
-    let joined = "…/$file$slash"
-    if text_width(joined) <= room {
-        // The lead never reaches into the `/` before the name.
-        let head = safe[0..if start > 0 { start - 1 } else { 0 }].clone()
-        let lead = start_that_fits(head, room - text_width(joined))
-        return "$lead$joined"
-    }
-    if text_width("$file$slash") <= room { return "$file$slash" }
-    if text_width(file) <= room { return file }
-    let cut = start_that_fits(file, room - 1)
-    "$cut…"
 }
 
 priv fn real_path(path: str) -> str needs { std.sys.Fs } {

@@ -16,14 +16,15 @@ pub fn shell_init(shell: str, binary: str, config: Config, state: str) -> str fa
         _ => fail ShellError.UnknownShell { shell: shell.clone() },
     }
     let out = hooks.clone()
-    // Ctrl-T and Ctrl-G wait for the files mode.
-    if config.up_key || config.ctrl_r_key || config.left_key || config.right_key || config.ctrl_o_key {
+    if config.up_key || config.ctrl_r_key || config.left_key || config.right_key || config.ctrl_o_key || config.ctrl_t_key || config.ctrl_g_key {
         out.push(keys
             .replace("@R@", switch(config.ctrl_r_key))
             .replace("@UP@", switch(config.up_key))
             .replace("@LEFT@", switch(config.left_key))
             .replace("@RIGHT@", switch(config.right_key))
-            .replace("@O@", switch(config.ctrl_o_key)))
+            .replace("@O@", switch(config.ctrl_o_key))
+            .replace("@T@", switch(config.ctrl_t_key))
+            .replace("@G@", switch(config.ctrl_g_key)))
     }
     out.push(tab)
     // The paths go in last: their text must never be read as a template token.
@@ -483,7 +484,7 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
     }
     _hmm_pick() {
         local chosen code
-        chosen=$(env HMM_SHELL=zsh "$_hmm_pick_bin" pick "$@" -- "$BUFFER" </dev/tty)
+        chosen=$(env HMM_SHELL=zsh HMM_LBUFFER="$LBUFFER" "$_hmm_pick_bin" pick "$@" -- "$BUFFER" </dev/tty)
         code=$?
         if (( code == 0 )); then
             BUFFER=$chosen
@@ -492,9 +493,31 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
             BUFFER=$chosen
             _hmm_bare_at "$chosen"
             CURSOR=$_hmm_at
+        elif (( code == 10 )); then
+            # A file or content result: one quoted word, inserted at the cursor. Never run.
+            LBUFFER+="$chosen "
+        elif (( code == 12 )); then
+            builtin cd -- "$chosen"
+        elif (( code == 11 )); then
+            # Edit paths: the command with @ placeholders, then the files picker on the first one.
+            local before=${chosen%%$'\x1f'*} after=${chosen#*$'\x1f'} picked original=$BUFFER point=$CURSOR
+            BUFFER="$before@$after"
+            CURSOR=$((${#before} + 1))
+            picked=$(env HMM_SHELL=zsh HMM_LBUFFER="$before@" HMM_FILES_LINE="$before@$after" "$_hmm_pick_bin" pick --files </dev/tty)
+            code=$?
+            if (( code == 12 )); then
+                BUFFER=$original
+                CURSOR=$point
+                builtin cd -- "$picked"
+            elif (( code == 10 )); then
+                BUFFER="$before$picked$after"
+                CURSOR=$((${#before} + ${#picked}))
+            fi
         fi
         zle reset-prompt
     }
+    _hmm_pick_files() { _hmm_pick --files; }
+    _hmm_pick_grep() { _hmm_pick --grep; }
     # Multiline buffers keep Up for moving between lines.
     _hmm_pick_up() {
         if [[ $BUFFER == *$'\n'* ]]; then zle up-line-or-history; else _hmm_pick; fi
@@ -522,6 +545,8 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
     zle -N _hmm_pick_left
     zle -N _hmm_pick_right
     zle -N _hmm_pick_commands
+    zle -N _hmm_pick_files
+    zle -N _hmm_pick_grep
     # Bind $2 in keymap $1 to widget $3 unless something other than zle's own $4 (or nothing) holds it.
     _hmm_bind() {
         local current=${${(z)"$(bindkey -M $1 "$2" 2>/dev/null)"}[-1]}
@@ -537,6 +562,8 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
         (( @UP@ )) && _hmm_bind $_hmm_keymap '^[[A' _hmm_pick_up 'up-line-or-(history|beginning-search)'
         (( @UP@ )) && _hmm_bind $_hmm_keymap '^[OA' _hmm_pick_up 'up-line-or-(history|beginning-search)'
         (( @O@ )) && _hmm_bind $_hmm_keymap '^O' _hmm_pick_commands 'accept-line-and-down-history|self-insert'
+        (( @T@ )) && _hmm_bind $_hmm_keymap '^T' _hmm_pick_files 'transpose-chars|self-insert'
+        (( @G@ )) && _hmm_bind $_hmm_keymap '^G' _hmm_pick_grep 'send-break|list-expand|self-insert'
         if (( @LEFT@ )); then
             _hmm_bind $_hmm_keymap '^[[D' _hmm_pick_left 'backward-char|vi-backward-char'
             _hmm_bind $_hmm_keymap '^[OD' _hmm_pick_left 'backward-char|vi-backward-char'
@@ -548,6 +575,8 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
     done
     # BSD and macOS ttys take Ctrl-O as DISCARD (flush output) before zle sees it.
     (( @O@ )) && [[ ${(j: :)_hmm_kept} != *'^O ('* ]] && stty discard undef 2>/dev/null
+    # BSD and macOS ttys take Ctrl-T as STATUS.
+    (( @T@ )) && [[ ${(j: :)_hmm_kept} != *'^T ('* ]] && stty status undef 2>/dev/null
     # Told once per change, not in every new shell.
     typeset _hmm_seen=@STATE@/kept-keys-zsh _hmm_list=${(j:, :)${(u)_hmm_kept}}
     if [[ $_hmm_list != "$(cat $_hmm_seen 2>/dev/null)" ]]; then
@@ -603,6 +632,24 @@ if [[ -o interactive && -z ${HMM_NO_KEYS-} ]]; then
             zle reset-prompt
             return
         fi
+        local word=${LBUFFER##*[[:space:]]}
+        if [[ $word == @* ]]; then
+            local hits
+            hits=$(env HMM_SHELL=zsh HMM_LBUFFER="$LBUFFER" "$_hmm_complete_bin" complete --word "$word" --limit 2 2>/dev/null)
+            if [[ $hits == *$'\n'* ]]; then
+                # Several matches: the files picker, filtered by the word.
+                local chosen code
+                chosen=$(env HMM_SHELL=zsh HMM_LBUFFER="$LBUFFER" HMM_FILES_QUERY="${word#@}" "$_hmm_complete_bin" pick --files </dev/tty)
+                code=$?
+                if (( code == 12 )); then builtin cd -- "$chosen"
+                elif (( code == 10 )); then LBUFFER="${LBUFFER%"$word"}$chosen"; fi
+                zle reset-prompt
+                return
+            elif [[ -n $hits ]]; then
+                LBUFFER="${LBUFFER%"$word"}$hits"
+                return
+            fi
+        fi
         # Plugins that wrap Tab can chain back into this widget: a re-entry completes plainly.
         if (( ${_hmm_in_tab-0} )); then zle expand-or-complete; return; fi
         local _hmm_in_tab=1
@@ -646,7 +693,9 @@ elif [[ $- == *i* && -z ${HMM_NO_KEYS-} ]]; then
     _hmm_pick() {
         (( BASH_VERSINFO[0] >= 5 )) || local LC_ALL=C
         local chosen code
-        chosen=$(env HMM_SHELL=bash "$_hmm_pick_bin" pick "$@" -- "$READLINE_LINE" </dev/tty)
+        local before after
+        _hmm_split
+        chosen=$(env HMM_SHELL=bash HMM_LBUFFER="$before" "$_hmm_pick_bin" pick "$@" -- "$READLINE_LINE" </dev/tty)
         code=$?
         if (( code == 0 )); then
             READLINE_LINE=$chosen
@@ -655,8 +704,36 @@ elif [[ $- == *i* && -z ${HMM_NO_KEYS-} ]]; then
             READLINE_LINE=$chosen
             _hmm_bare_at "$chosen"
             READLINE_POINT=$_hmm_at
+        elif (( code == 10 )); then
+            # A file or content result: one quoted word, inserted at the cursor. Never run.
+            READLINE_LINE="$before$chosen $after"
+            READLINE_POINT=$(( ${#before} + ${#chosen} + 1 ))
+        elif (( code == 12 )); then
+            builtin cd -- "$chosen"
+        elif (( code == 11 )); then
+            # Edit paths: the command with @ placeholders, then the files picker on the first one.
+            local head=${chosen%%$'\x1f'*} tail=${chosen#*$'\x1f'} picked original=$READLINE_LINE point=$READLINE_POINT
+            READLINE_LINE="$head@$tail"
+            READLINE_POINT=$(( ${#head} + 1 ))
+            picked=$(env HMM_SHELL=bash HMM_LBUFFER="$head@" HMM_FILES_LINE="$head@$tail" "$_hmm_pick_bin" pick --files </dev/tty)
+            code=$?
+            if (( code == 12 )); then
+                READLINE_LINE=$original
+                READLINE_POINT=$point
+                builtin cd -- "$picked"
+            elif (( code == 10 )); then
+                READLINE_LINE="$head$picked$tail"
+                READLINE_POINT=$(( ${#head} + ${#picked} ))
+            fi
         fi
     }
+    # The text on each side of the cursor. READLINE_POINT counts characters from Bash 5 on.
+    _hmm_split() {
+        before=${READLINE_LINE:0:READLINE_POINT}
+        after=${READLINE_LINE:READLINE_POINT}
+    }
+    _hmm_pick_files() { _hmm_pick --files; }
+    _hmm_pick_grep() { _hmm_pick --grep; }
     _hmm_pick_left() {
         if [[ -z $READLINE_LINE ]]; then
             _hmm_pick
@@ -705,6 +782,12 @@ elif [[ $- == *i* && -z ${HMM_NO_KEYS-} ]]; then
         # BSD and macOS ttys take Ctrl-O as DISCARD (flush output) before readline sees it.
         [[ $_hmm_kept == *'\C-o'* ]] || stty discard undef 2>/dev/null
     fi
+    if (( @T@ )); then
+        _hmm_bind '\C-t' _hmm_pick_files transpose-chars
+        # BSD and macOS ttys take Ctrl-T as STATUS.
+        [[ $_hmm_kept == *'\C-t'* ]] || stty status undef 2>/dev/null
+    fi
+    (( @G@ )) && _hmm_bind '\C-g' _hmm_pick_grep abort
     if (( @LEFT@ )); then
         _hmm_bind '\e[D' _hmm_pick_left backward-char
         _hmm_bind '\eOD' _hmm_pick_left backward-char
@@ -761,6 +844,22 @@ if [[ $- == *i* && -z ${HMM_NO_KEYS-} ]] && (( BASH_VERSINFO[0] >= 4 )); then
             break
         done < <(bind -p 2>/dev/null)
         unset _hmm_bind_line
+        # Completes the `@` word before the cursor; false when no path matches it.
+        _hmm_at_path() {
+            local word=${before##*[[:space:]]} hits
+            hits=$(env HMM_SHELL=bash HMM_LBUFFER="$before" "$_hmm_complete_bin" complete --word "$word" --limit 2 2>/dev/null)
+            [[ -n $hits ]] || return 1
+            if [[ $hits == *$'\n'* ]]; then
+                local code
+                hits=$(env HMM_SHELL=bash HMM_LBUFFER="$before" HMM_FILES_QUERY="${word#@}" "$_hmm_complete_bin" pick --files </dev/tty)
+                code=$?
+                if (( code == 12 )); then builtin cd -- "$hits"; fi
+                (( code == 10 )) || return 0
+            fi
+            local head=${before%"$word"}$hits
+            READLINE_LINE=$head$after
+            READLINE_POINT=${#head}
+        }
         _hmm_tab() {
             (( BASH_VERSINFO[0] >= 5 )) || local LC_ALL=C
             local before=${READLINE_LINE:0:READLINE_POINT} after=${READLINE_LINE:READLINE_POINT}
@@ -772,6 +871,8 @@ if [[ $- == *i* && -z ${HMM_NO_KEYS-} ]] && (( BASH_VERSINFO[0] >= 4 )); then
                     _hmm_bare_at "$chosen"
                     READLINE_POINT=$_hmm_at
                 fi
+                bind '"\e[0n": redraw-current-line'
+            elif [[ ${before##*[[:space:]]} == @* ]] && _hmm_at_path; then
                 bind '"\e[0n": redraw-current-line'
             else
                 bind "\"\e[0n\": $_hmm_tab_orig"
@@ -797,7 +898,8 @@ if status is-interactive; and test -z "$HMM_NO_KEYS"
     end
     function _hmm_pick
         set -l query (commandline | string collect)
-        set -l chosen (env HMM_SHELL=fish $_hmm_pick_bin pick $argv -- "$query" </dev/tty | string collect)
+        set -l left (commandline -c | string collect)
+        set -l chosen (env HMM_SHELL=fish HMM_LBUFFER="$left" $_hmm_pick_bin pick $argv -- "$query" </dev/tty | string collect)
         set -l code $pipestatus[1]
         if test $code -eq 0
             commandline -r -- "$chosen"
@@ -805,8 +907,37 @@ if status is-interactive; and test -z "$HMM_NO_KEYS"
         else if test $code -eq 13
             commandline -r -- "$chosen"
             _hmm_bare_at "$chosen"
+        else if test $code -eq 10
+            # A file or content result: one quoted word, inserted at the cursor. Never run.
+            commandline -i -- "$chosen "
+        else if test $code -eq 12
+            builtin cd -- "$chosen"
+        else if test $code -eq 11
+            # Edit paths: the command with @ placeholders, then the files picker on the first one.
+            set -l head (string replace -r -- '(?s)\x1f.*' '' "$chosen" | string collect)
+            set -l tail (string replace -r -- '(?s)^.*\x1f' '' "$chosen" | string collect)
+            set -l original (commandline | string collect)
+            set -l point (commandline -C)
+            commandline -r -- "$head@$tail"
+            commandline -C (math (string length -- "$head") + 1)
+            set -l picked (env HMM_SHELL=fish HMM_LBUFFER="$head@" HMM_FILES_LINE="$head@$tail" $_hmm_pick_bin pick --files </dev/tty | string collect)
+            set code $pipestatus[1]
+            if test $code -eq 12
+                commandline -r -- "$original"
+                commandline -C $point
+                builtin cd -- "$picked"
+            else if test $code -eq 10
+                commandline -r -- "$head$picked$tail"
+                commandline -C (string length -- "$head$picked")
+            end
         end
         commandline -f repaint
+    end
+    function _hmm_pick_files
+        _hmm_pick --files
+    end
+    function _hmm_pick_grep
+        _hmm_pick --grep
     end
     # Up moves within a multiline command or an open pager instead.
     function _hmm_pick_up
@@ -855,6 +986,9 @@ if status is-interactive; and test -z "$HMM_NO_KEYS"
         # BSD and macOS ttys take Ctrl-O as DISCARD (flush output).
         stty discard undef 2>/dev/null
     end
+    test @T@ = 1; and _hmm_bind \ct _hmm_pick_files
+    test @T@ = 1; and stty status undef 2>/dev/null
+    test @G@ = 1; and _hmm_bind \cg _hmm_pick_grep
     test @UP@ = 1; and _hmm_bind \e\[A _hmm_pick_up
     test @UP@ = 1; and _hmm_bind \eOA _hmm_pick_up
     if test @LEFT@ = 1
@@ -882,6 +1016,25 @@ if status is-interactive; and test -z "$HMM_NO_KEYS"
     function _hmm_complete_widget
         set -l before (commandline -c | string collect)
         if not string match -qr -- '(?:^|[[:space:]])@@(?:[[:space:]][^@]*)?$' "$before"
+            set -l word (commandline -ct | string collect)
+            if string match -q -- '@*' "$word"
+                set -l hits (env HMM_SHELL=fish HMM_LBUFFER="$before" $_hmm_complete_bin complete --word "$word" --limit 2 2>/dev/null)
+                if test (count $hits) -eq 1
+                    commandline -t -- $hits[1]
+                    return
+                else if test (count $hits) -gt 1
+                    # Several matches: the files picker, filtered by the word.
+                    set -l chosen (env HMM_SHELL=fish HMM_LBUFFER="$before" HMM_FILES_QUERY=(string sub -s 2 -- "$word") $_hmm_complete_bin pick --files </dev/tty | string collect)
+                    set -l code $pipestatus[1]
+                    if test $code -eq 12
+                        builtin cd -- "$chosen"
+                    else if test $code -eq 10
+                        commandline -t -- "$chosen"
+                    end
+                    commandline -f repaint
+                    return
+                end
+            end
             commandline -f complete
             return
         end

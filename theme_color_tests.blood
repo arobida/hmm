@@ -1,0 +1,46 @@
+namespace hmm
+
+priv fn color_name(c: ui.tokens.PackedColor) -> str {
+    for n in 0..8u8 {
+        if c == ui.tokens.PackedColor.ansi(n) { return "$n" }
+    }
+    "?"
+}
+
+priv fn color_parts(text: str) -> str {
+    let out = ""
+    let styled = code_styles(text)
+    for i in 0..styled.len() { out.push("${text[styled[i].lo..styled[i].hi]}:${color_name(styled[i].style.foreground)}|") }
+    out
+}
+
+test "colors: program, flags, strings, paths and operators" {
+    assert color_parts("grep -rn 'a b' src/x | wc && ls > out") == "grep:4|-rn:6|'a b':2|src/x:5||:1|wc:4|&&:1|ls:4|>:1|"
+    assert color_parts("A=1 make \"unclosed") == "make:4|\"unclosed:2|"
+    assert color_parts("") == ""
+}
+
+test "colors: LS_COLORS folders and the longest extension" {
+    let c = LsColors.parse("di=01;35:*.gz=31:*.tar.gz=38;5;4:fi=2:bad")
+    assert c.style("a/").foreground == ui.tokens.PackedColor.ansi(5) && c.style("a/").bold
+    assert c.style("x.TAR.GZ").foreground == ui.tokens.PackedColor.ansi(4)
+    assert c.style("x.gz").foreground == ui.tokens.PackedColor.ansi(1)
+    assert c.style("x.txt").dim
+}
+
+test "colors: a cut listing is said in the head, or below it when narrow" {
+    for width in [80u64, 40u64] {
+        let f = Panel { title: "files", japanese: "ファイル", scope: "~/a", from: "~", truncated: true }
+        let out = ""
+        for line in frame(f, width, 14, .Plain, 0) { out.push("${line_text(line)}\n") }
+        assert out.contains("more files not shown")
+    }
+}
+
+test "menu: the words of each command" {
+    assert menu_arguments("search", "a  -r", "/bin/zsh", "/h") == ["search", "--", "a", "-r"]
+    assert menu_arguments("import", "~/x.jsonl", "", "/h") == ["import", "jsonl", "/h/x.jsonl"]
+    assert menu_arguments("shell-init", "", "/opt/homebrew/bin/fish", "/h") == ["shell-init", "fish"]
+    assert menu_arguments("shell-init", "", "", "/h") == ["shell-init", "zsh"]
+    assert menu_arguments("pick", "", "", "/h") == ["pick", "--suggest"]
+}

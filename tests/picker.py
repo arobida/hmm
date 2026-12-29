@@ -34,7 +34,7 @@ SHELLS = {
     "fish": ("fish", "/opt/homebrew/bin/fish", ["--no-config", "-i"]),
 }
 MODEL = os.environ.get("HMM_TEST_DENSE_MODEL", os.path.expanduser("~/Dev/Apps/smcli/models/blink-shell"))
-KEYS = {"upKey": True, "ctrlRKey": True, "ctrlOKey": True, "leftKey": True, "rightKey": True}
+KEYS = {"upKey": True, "ctrlRKey": True, "ctrlOKey": True, "leftKey": True, "rightKey": True, "ctrlTKey": True, "ctrlGKey": True}
 UP, DOWN, LEFT, RIGHT = "\x1b[A", "\x1b[B", "\x1b[D", "\x1b[C"
 ENTER, ESC, TAB, CTRL_C, CTRL_O, CTRL_R, CTRL_U = "\r", "\x1b", "\t", "\x03", "\x0f", "\x12", "\x15"
 
@@ -81,14 +81,21 @@ def make_history(binary, work, rows=HISTORY, extra=0):
 
 
 class Term:
-    def __init__(self, ctx, shell, keys=True, cols=80, rows=24, env=None, before="", after="", history=HISTORY):
+    def __init__(self, ctx, shell, keys=True, cols=80, rows=24, env=None, before="", after="", history=HISTORY, tree=None, settings=None):
         self.kind, program, flags = SHELLS[shell]
-        self.work = tempfile.mkdtemp(prefix="hmm-pick-", dir=ctx.tmp)
+        self.work = os.path.realpath(tempfile.mkdtemp(prefix="hmm-pick-", dir=ctx.tmp))
         self.binary = ctx.binary
         self.db = make_history(ctx.binary, self.work, history)
         cfg = os.path.join(self.work, "config.json")
         with open(cfg, "w") as out:
             config(out, keys)
+        if settings:
+            with open(cfg) as src:
+                body = {**json.load(src), **settings}
+            with open(cfg, "w") as out:
+                json.dump(body, out)
+        if tree:
+            tree(self.work)
         full = {
             "HOME": self.work, "ZDOTDIR": self.work, "HMM_DB": self.db, "HMM_CONFIG": cfg,
             "PATH": "/opt/homebrew/bin:/usr/bin:/bin", "TERM": "xterm-256color", "COLORTERM": "truecolor",
@@ -468,12 +475,432 @@ def kept(ctx, shell):
     open_picker(t, UP)
 
 
+# ---- files and content ----
+
+CTRL_A, CTRL_E, CTRL_G, CTRL_T = "\x01", "\x05", "\x07", "\x14"
+SHIFT_TAB, ALT_ENTER, CTRL_ENTER = "\x1b[Z", "\x1b\r", "\x1b[13;5u"
+ODD = ["my file.txt", "q'uote.txt", "new\nline.txt", "-dash.txt"]
+
+
+def tree(work):
+    """A project with a repository, odd names and a needle in two files."""
+    proj = os.path.join(work, "proj")
+    for folder in [".git", "src", "docs", "crates/alpha"]:
+        os.makedirs(os.path.join(proj, folder), exist_ok=True)
+    files = {"src/main.rs": "fn main() {\n    let Needle = 1;\n}\n", "docs/guide.md": "the needle of the guide\n", "crates/alpha/lib.rs": "pub fn a() {}\n"}
+    for name in ODD + ["x $(expr 40 + 2).txt"]:
+        files[name] = "ok\n"
+    for name, body in files.items():
+        with open(os.path.join(proj, name), "w") as out:
+            out.write(body)
+
+
+def project(ctx, shell, **options):
+    return ctx.term(shell, tree=tree, before="cd proj", **options)
+
+
+def files_open(t, key=CTRL_T, title="FILES"):
+    open_picker(t, key, title)
+    t.gone("LOADING")
+
+
+def pick_file(t, query, key=ENTER):
+    t.type(query)
+    t.send(key, 0.8)
+
+
+def files_closed(t):
+    t.gone(" ESC CANCEL")
+    t.pump(0.3)
+
+
+def files_insert(ctx, shell):
+    t = project(ctx, shell)
+    t.type("cat ")
+    files_open(t)
+    ctx.shot(t, shell, "files")
+    pick_file(t, "main")
+    files_closed(t)
+    assert t.line() == "cat src/main.rs", t.visible()
+    t.send(ENTER, 0.6)
+    t.wait("Needle = 1")
+    # The pick is learned, so it leads a blank query.
+    # Another command, so that fish suggests nothing after it.
+    t.type("wc ")
+    files_open(t)
+    rows = [l for l in t.screen.lines() if l.startswith("▶")]
+    assert rows and "src/main.rs" in rows[0], t.visible()
+    t.send(ESC, 0.8)
+    files_closed(t)
+    assert t.line() == "wc", t.visible()
+    con = sqlite3.connect(t.db)
+    assert con.execute("select path, mode, query from file_selections").fetchall() == [("src/main.rs", "files", "main")]
+    con.close()
+
+
+def files_scope(ctx, shell):
+    t = project(ctx, shell)
+    files_open(t)
+    t.wait("~/proj")
+    t.type("alpha")
+    t.wait("crates/alpha/")
+    t.send(CTRL_A, 0.4)
+    assert "~/proj" in t.visible() and "→" not in t.visible(), t.visible()
+    t.send(TAB, 0.6)
+    t.wait("~/proj → ~/proj/crates/alpha")
+    t.wait("lib.rs")
+    ctx.shot(t, shell, "files-narrowed")
+    t.send(SHIFT_TAB, 0.6)
+    t.wait("~/proj → ~/proj/crates")
+    t.send(SHIFT_TAB, 0.6)
+    t.gone("→")
+    t.send(SHIFT_TAB, 0.6)
+    t.wait("~/proj → ~")
+    t.send(SHIFT_TAB, 0.6)
+    assert "~/proj → ~ " in t.visible(), t.visible()
+    t.send(ESC, 0.8)
+    files_closed(t)
+    assert t.line() == "", t.visible()
+
+
+def files_jump(ctx, shell):
+    for key in [ALT_ENTER, CTRL_ENTER]:
+        t = project(ctx, shell)
+        t.type("abc")
+        files_open(t)
+        pick_file(t, "alpha", key)
+        files_closed(t)
+        assert t.line() == "abc", t.visible()
+        t.send(CTRL_U + CTRL_C, 0.5)
+        t.type("basename $PWD")
+        t.send(ENTER, 0.6)
+        t.wait("alpha")
+
+
+def files_folders(ctx, shell):
+    t = project(ctx, shell)
+    t.type("cd ")
+    files_open(t)
+    t.wait("[FOLDERS]")
+    assert "guide.md" not in t.visible(), t.visible()
+    pick_file(t, "alpha")
+    files_closed(t)
+    assert t.line() == "cd crates/alpha/", t.visible()
+    t.send(CTRL_U + CTRL_C, 0.5)
+    files_open(t)
+    t.send(CTRL_T, 0.6)
+    t.wait("[FOLDERS]")
+    t.send(CTRL_T, 0.6)
+    t.wait("[FILES]")
+    assert not any(l.rstrip().endswith("crates/alpha/") for l in t.screen.lines() if l.startswith(("▶", "   "))), t.visible()
+
+
+def files_odd_names(ctx, shell):
+    t = project(ctx, shell)
+    for i, (query, name) in enumerate([("myfile", "my file.txt"), ("quote", "q'uote.txt"), ("newline", "new\nline.txt"), ("dash", "-dash.txt")]):
+        t.type(f"cat ")
+        files_open(t)
+        pick_file(t, query)
+        files_closed(t)
+        t.type(f"> out{i} && echo done-$(expr {i} + 0)")
+        t.send(ENTER, 0.8)
+        t.wait(f"done-{i}")
+        with open(os.path.join(t.work, "proj", f"out{i}")) as got:
+            assert got.read() == "ok\n", (name, t.visible())
+        t.send("\x0c", 0.4)
+    t.type("cat ")
+    files_open(t)
+    pick_file(t, "expr")
+    t.wait("cannot insert this name safely", visible=False)
+    t.not_run()
+
+
+def files_refused(ctx, shell):
+    t = project(ctx, shell)
+    t.type('echo "x ')
+    files_open(t)
+    pick_file(t, "main")
+    t.wait("not inserting a path inside", visible=False)
+    t.pump(0.4)
+    assert "src/main.rs" not in t.line(), t.visible()
+    t.not_run()
+
+
+def content(ctx, shell, env=None):
+    t = project(ctx, shell, env=env)
+    t.type("wc ")
+    open_picker(t, CTRL_G, "CONTENT")
+    t.wait("type to search file contents")
+    t.type("needle")
+    t.wait("src/main.rs:2")
+    t.wait("docs/guide.md:1")
+    ctx.shot(t, shell, "content" if not env else "content-no-rg")
+    t.type(" of")
+    t.gone("src/main.rs:2")
+    t.send(ENTER, 0.8)
+    files_closed(t)
+    assert t.line() == "wc docs/guide.md", t.visible()
+    t.not_run()
+
+
+def content_no_rg(ctx, shell):
+    content(ctx, shell, env={"PATH": "/usr/bin:/bin"})
+
+
+def content_one_file(ctx, shell):
+    t = project(ctx, shell)
+    files_open(t)
+    t.type("main")
+    t.wait("▶  src/main.rs")
+    t.send(TAB, 0.6)
+    t.wait("01 CONTENT")
+    t.wait("~/proj/src/main.rs")
+    t.type("needle")
+    t.wait("src/main.rs:2")
+    assert "guide.md" not in t.visible(), t.visible()
+    ctx.shot(t, shell, "content-one-file")
+    t.send(SHIFT_TAB, 0.6)
+    t.wait("01 FILES")
+    t.wait("> main")
+    # Ctrl-G searches everything; Ctrl-R goes back to the history with its own query.
+    t.send(CTRL_G, 0.6)
+    t.wait("01 CONTENT")
+    t.wait("docs/guide.md:1")
+    t.send(CTRL_R, 0.6)
+    t.wait("01 HISTORY")
+
+
+def switch_from_history(ctx, shell):
+    t = project(ctx, shell)
+    open_picker(t)
+    t.type("gst")
+    t.send(CTRL_T, 0.6)
+    t.wait("01 FILES")
+    t.send(CTRL_R, 0.6)
+    t.wait("01 HISTORY")
+    t.wait("> gst")
+    t.send(ESC, 0.8)
+    files_closed(t)
+    off = project(ctx, shell, settings={"ctrlTKey": False, "ctrlGKey": False})
+    open_picker(off)
+    off.send(CTRL_T + CTRL_G, 0.8)
+    assert "01 HISTORY" in off.visible() and "^T" not in off.visible(), off.visible()
+    off.send(ESC, 0.8)
+    off.send(CTRL_G, 0.6)
+    assert "01 CONTENT" not in off.visible(), off.visible()
+
+
+def edit_paths(ctx, shell):
+    t = project(ctx, shell, history=HISTORY + [("cat src/main.rs", None, 0)], settings=None)
+    con = sqlite3.connect(t.db)
+    con.execute("update commands set directory = ?", (os.path.join(t.work, "proj"),))
+    con.commit()
+    con.close()
+    open_picker(t)
+    t.type("cat src")
+    t.send(CTRL_E, 0.8)
+    t.wait("01 FILES")
+    t.wait("editing: cat @")
+    ctx.shot(t, shell, "files-edit-paths")
+    pick_file(t, "guide")
+    files_closed(t)
+    assert t.line() == "cat docs/guide.md", t.visible()
+    t.not_run()
+
+
+def at_completion(ctx, shell):
+    t = project(ctx, shell)
+    t.type("vim @mainrs")
+    t.send(TAB, 1.0)
+    assert t.line() == "vim src/main.rs", t.visible()
+    t.send(CTRL_U + CTRL_C, 0.5)
+    t.type("cd @alph")
+    t.send(TAB, 1.0)
+    assert t.line() == "cd crates/alpha/", t.visible()
+    t.send(CTRL_U + CTRL_C, 0.5)
+    t.type("cat @.rs")
+    t.send(TAB, 1.0)
+    t.wait("01 FILES")
+    t.wait("> .rs")
+    t.gone("LOADING")
+    t.send(CTRL_U)
+    t.type("lib")
+    t.send(ENTER, 0.8)
+    files_closed(t)
+    assert t.line() == "cat crates/alpha/lib.rs", t.visible()
+    t.send(CTRL_U + CTRL_C, 0.5)
+    for typed in ["npm i @types/node", 'echo "@mainrs']:
+        t.type(typed)
+        t.send(TAB, 1.0)
+        assert t.line() == typed, t.visible()
+        t.send(CTRL_U + CTRL_C, 0.5)
+    # Plain completion still works.
+    t.type("cat docs/gu")
+    t.send(TAB, 1.0)
+    assert t.line() == "cat docs/guide.md", t.visible()
+
+
+def files_narrow(ctx, shell):
+    t = project(ctx, shell, cols=40, rows=12)
+    open_picker(t, CTRL_T, "FILES", foot="INSERT")
+    t.gone("LOADING")
+    assert all(len(l) <= 40 for l in t.screen.lines()), t.visible()
+    ctx.shot(t, shell, "files-40")
+    t.send(ESC, 0.8)
+    files_closed(t)
+    open_picker(t, CTRL_G, "CONTENT", foot="INSERT")
+    t.type("needle")
+    t.wait(":2")
+    ctx.shot(t, shell, "content-40")
+
+
+def file_colors(ctx, shell):
+    colors = {"LS_COLORS": "di=01;35:*.md=33"}
+    seen = {}
+    for name, env, on in [("on", colors, True), ("off", colors, False), ("plain", {**colors, "NO_COLOR": "1"}, True)]:
+        t = project(ctx, shell, env=env, settings={"atCompletionLsColors": on})
+        mark = len(t.raw)
+        files_open(t)
+        t.wait("guide.md")
+        t.pump(0.5)
+        seen[name] = bytes(t.raw[mark:])
+    sgr = lambda data: set(p for m in re.findall(rb"\x1b\[([0-9;:]*)m", data) for p in [m])
+    magenta = lambda data: any(re.search(rb"(^|;)(35|38;5;5)($|;)", m) for m in sgr(data))
+    assert magenta(seen["on"]) and not magenta(seen["off"]) and not magenta(seen["plain"]), sgr(seen["on"])
+
+
+def command_colors(ctx, shell):
+    for env, colored in [({}, True), ({"NO_COLOR": "1"}, False)]:
+        t = ctx.term(shell, env=env, history=[("grep -rn 'a b' src/x | wc", None, 0), ("true", None, 0)])
+        mark = len(t.raw)
+        open_picker(t)
+        t.wait("grep -rn")
+        t.pump(0.5)
+        codes = re.findall(rb"\x1b\[([0-9;:]*)m", bytes(t.raw[mark:]))
+        # The string is green, in the terminal's own palette.
+        green = any(re.search(rb"(^|;)(32|38;5;2)($|;)", c) for c in codes)
+        assert green == colored, codes
+        ctx.shot(t, shell, "history-colors" if colored else "history-no-color")
+
+
+def menu(ctx, shell):
+    t = ctx.term(shell)
+    t.type(f"{t.binary}")
+    t.send(ENTER, 0.2)
+    t.wait("01 MENU")
+    t.wait("Check health")
+    ctx.shot(t, shell, "menu")
+    t.send(ESC, 0.8)
+    t.gone("01 MENU")
+    t.send("\x0c", 0.4)
+    t.type(f"{t.binary}")
+    t.send(ENTER, 0.2)
+    t.wait("01 MENU")
+    t.send(DOWN * 9 + ENTER, 0.8)
+    t.wait("usage: hmm COMMAND")
+    t.send("\x0c", 0.4)
+    t.type(f"{t.binary}")
+    t.send(ENTER, 0.2)
+    t.wait("01 MENU")
+    t.send(ENTER, 0.4)
+    t.wait("type the search for")
+    t.type("make missing")
+    t.send(ENTER, 1.5)
+    t.wait("make missing-target", visible=False)
+    t.send("\x0c", 0.4)
+    t.type(f'echo "[$({t.binary} 2>&1)]"')
+    t.send(ENTER, 0.8)
+    t.wait("no command")
+
+
+def big_tree(work):
+    for d in range(500):
+        folder = os.path.join(work, "proj", f"dir{d:03}")
+        os.makedirs(folder, exist_ok=True)
+        for f in range(100):
+            open(os.path.join(folder, f"file{f:03}.txt"), "w").close()
+    open(os.path.join(work, "proj", "dir499", "zz-last-one.rs"), "w").close()
+
+
+def files_big(ctx, shell):
+    t = ctx.term(shell, tree=big_tree, before="cd proj")
+    start = time.perf_counter()
+    os.write(t.fd, CTRL_T.encode())
+    assert t.pump(10, lambda: "dir000/" in t.visible()), t.visible()
+    first = (time.perf_counter() - start) * 1000
+    listing = "LOADING" in t.visible()
+    start = time.perf_counter()
+    os.write(t.fd, b"zzlast")
+    assert t.pump(10, lambda: "> zzlast" in t.visible()), t.visible()
+    typed = (time.perf_counter() - start) * 1000
+    t.wait("dir499/zz-last-one.rs", 30)
+    t.gone("LOADING", 30)
+    t.wait("50501")
+    print(f"     {shell}: first rows {first:.0f} ms (still listing: {listing}), six keys shown in {typed:.0f} ms")
+    ctx.shot(t, shell, "files-50000")
+    assert typed < 500, typed
+
+
+def content_no_orphan(ctx, shell):
+    """A slow `rg` is stopped with its search: none is left after the query changes and the picker closes."""
+    def slow(work):
+        tree(work)
+        os.makedirs(os.path.join(work, "bin"))
+        script = os.path.join(work, "bin", "rg")
+        with open(script, "w") as out:
+            out.write(f"#!/bin/sh\necho $$ >> {work}/pids\nsleep 0.4\nexec /opt/homebrew/bin/rg \"$@\"\n")
+        os.chmod(script, 0o755)
+    work = {}
+    def make(path):
+        work["path"] = path
+        slow(path)
+    t = ctx.term(shell, tree=make, before="cd proj", settings=None)
+    t.send("\x0c", 0.3)
+    prefix = f"export PATH={work['path']}/bin:$PATH" if t.kind != "fish" else f"set -gx PATH {work['path']}/bin $PATH"
+    t.type(prefix)
+    t.send(ENTER, 0.5)
+    open_picker(t, CTRL_G, "CONTENT")
+    t.type("nee")
+    t.send("d", 0.15)
+    t.send(ESC, 1.5)
+    files_closed(t)
+    pids = [int(p) for p in open(os.path.join(work["path"], "pids")).read().split()]
+    assert pids, "rg did not run"
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+            raise AssertionError(f"rg {pid} is still running")
+        except ProcessLookupError:
+            pass
+
+
+def example_words(ctx, shell):
+    """A plain question lists examples with descriptions, and neither editor keys nor unrelated history."""
+    history = [("ls -la /srv/unrelated-thing", None, 0), ("docker logs -f service-unrelated", None, 0)]
+    for cols, name in [(80, "examples-undo"), (40, "examples-undo-40")]:
+        t = ctx.term(shell, history=history, cols=cols)
+        open_picker(t, CTRL_O, "EXAMPLES", foot="INSERT")
+        t.type("undo last commit keep changes")
+        t.wait("git reset", 30)
+        t.gone("LOADING", 30)
+        t.pump(1.0)
+        screen = t.visible()
+        assert "<Esc>" not in screen and "unrelated" not in screen, screen
+        rows = [l for l in screen.splitlines() if "git reset" in l]
+        assert "undo" in screen.lower().replace("> undo", ""), screen
+        if cols == 80:
+            assert any(re.search(r"(TLDR|CHEAT) +.*  [A-Z].*[a-z]", l) for l in screen.splitlines()), screen
+        ctx.shot(t, shell, name)
+
+
 ALL = ["zsh", "bash5", "fish"]
+FILE_CASES = [(c, ALL) for c in (files_insert, files_scope, files_jump, files_folders, files_odd_names, files_refused, content, content_no_rg,
+    content_one_file, switch_from_history, edit_paths, at_completion, files_narrow, file_colors, command_colors, menu, files_big, content_no_orphan, example_words)]
 CASES = [
     (insert, ALL), (esc_keeps, ALL), (modes, ALL), (alias_and_multiline, ALL), (text_safety, ALL), (ctrl_c, ALL),
     (narrow, ALL), (resize, ALL), (locked, ALL), (examples, ALL), (examples_from_history, ALL), (plain_tab, ALL + ["bash3.2"]), (keys, ALL),
     (keys_off, ALL + ["bash3.2"]), (no_keys_env, ALL), (kept, ALL), (bash3_tab, ["bash3.2"]),
-]
+] + FILE_CASES
 
 
 class Context:

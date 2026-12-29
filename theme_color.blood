@@ -1,0 +1,139 @@
+/// Colors of row text: a display lexer for commands and `LS_COLORS` for file rows. Both use the terminal's own
+/// colors, so light and dark backgrounds stay readable.
+namespace hmm
+
+@derive(Copy)
+pub struct Styled {
+    lo: u64
+    hi: u64
+    style: tui.Style
+}
+
+priv fn ansi(n: u8) -> tui.Style { tui.Style { foreground: ui.tokens.PackedColor.ansi(n) } }
+
+priv fn is_operator(c: u8) -> bool { c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '(' || c == ')' }
+
+priv fn ends_word(c: u8) -> bool { c == ' ' || c == '\t' || c == '\'' || c == '"' || is_operator(c) }
+
+/// The colored byte ranges of `text`, in order: program, flags, strings, paths and operators. It is no shell
+/// parser and never changes the text.
+pub fn code_styles(text: str) -> Vec<Styled> {
+    let out: Vec<Styled> = []
+    let n = text.len()
+    let i: u64 = 0
+    let command = true
+    while i < n {
+        let start = i
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' {
+            i += 1
+        } else if c == '\'' || c == '"' {
+            i += 1
+            while i < n {
+                let d = text.byte(i)
+                i += 1
+                if d == c { break }
+                if d == '\\' && c == '"' && i < n { i += 1 }
+            }
+            out.push(Styled { lo: start, hi: i, style: ansi(2) })
+            command = false
+        } else if is_operator(c) {
+            i += 1
+            while i < n && is_operator(text.byte(i)) && text.byte(i) != '(' && text.byte(i) != ')' { i += 1 }
+            out.push(Styled { lo: start, hi: i, style: ansi(1) })
+            // A redirection is followed by a file, not by a program.
+            command = c != '<' && c != '>' && c != ')'
+        } else {
+            let slash = false
+            let assignment = false
+            while i < n && !ends_word(text.byte(i)) {
+                let d = text.byte(i)
+                if d == '/' { slash = true }
+                if d == '=' { assignment = true }
+                i += if d == '\\' && i + 1 < n { 2 } else { 1 }
+            }
+            if command && !assignment {
+                out.push(Styled { lo: start, hi: i, style: tui.Style { foreground: ui.tokens.PackedColor.ansi(4), bold: true } })
+                command = false
+            } else if c == '-' {
+                out.push(Styled { lo: start, hi: i, style: ansi(6) })
+            } else if slash || c == '~' {
+                out.push(Styled { lo: start, hi: i, style: ansi(5) })
+            }
+        }
+    }
+    out
+}
+
+/// Row colors from `LS_COLORS`: folders, the file default and `*.ext` entries. Backgrounds are dropped.
+pub struct LsColors {
+    dir: tui.Style
+    file: tui.Style
+    ext: Vec<(str, tui.Style)>
+}
+
+/// SGR codes as a foreground style. Unknown or cut codes are skipped.
+priv fn sgr(codes: str) -> tui.Style {
+    let parts: Vec<u64> = []
+    for part in codes.split(";") {
+        let n = std.num.parse_u64(part) catch { std.Malformed {} => continue, std.Overflow {} => continue }
+        parts.push(n)
+    }
+    let style = tui.Style {}
+    let i: u64 = 0
+    while i < parts.len() {
+        let n = parts[i]
+        if n == 1 { style.bold = true }
+        if n == 2 { style.dim = true }
+        if n == 4 { style.underline = true }
+        if n >= 30 && n <= 37 { style.foreground = ui.tokens.PackedColor.ansi((n - 30).to_u8()) }
+        if n >= 90 && n <= 97 { style.foreground = ui.tokens.PackedColor.ansi((n - 82).to_u8()) }
+        if n == 38 || n == 48 {
+            let kind = if i + 1 < parts.len() { parts[i + 1] } else { 0 }
+            if kind == 5 && i + 2 < parts.len() {
+                if n == 38 && parts[i + 2] < 256 { style.foreground = ui.tokens.PackedColor.ansi(parts[i + 2].to_u8()) }
+                i += 2
+            } else if kind == 2 && i + 4 < parts.len() {
+                if n == 38 { style.foreground = ui.tokens.PackedColor.hex((((parts[i + 2] & 255) << 16) | ((parts[i + 3] & 255) << 8) | (parts[i + 4] & 255)).to_u32()) }
+                i += 4
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+    style
+}
+
+pub fn LsColors.parse(spec: str) -> LsColors {
+    let out = LsColors { dir: tui.Style { foreground: ui.tokens.PackedColor.ansi(4), bold: true }, file: tui.Style {}, ext: [] }
+    for entry in spec.split(":") {
+        let at = entry.find("=") catch { NotFound {} => continue }
+        let key = entry[0..at].clone()
+        let style = sgr(entry[at + 1..entry.len()].clone())
+        if key == "di" {
+            out.dir = style
+        } else if key == "fi" {
+            out.file = style
+        } else if key.starts_with("*.") {
+            out.ext.push((std.text.ascii_lower_str(key[1..key.len()].clone()), style))
+        }
+    }
+    out
+}
+
+pub fn LsColors.style(c: LsColors, path: str) -> tui.Style {
+    if path.ends_with("/") { return c.dir }
+    let lower = std.text.ascii_lower_str(path)
+    // The longest suffix wins: `.tar.gz` before `.gz`.
+    let best: u64 = 0
+    let found = c.file
+    for i in 0..c.ext.len() {
+        let (suffix, style) = c.ext[i]
+        if suffix.len() > best && lower.ends_with(suffix) {
+            best = suffix.len()
+            found = style
+        }
+    }
+    found
+}

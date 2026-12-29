@@ -40,6 +40,14 @@ pub struct Item {
     matches: Vec<(u64, u64)> = []
     /// A shape that shows the row's state without colour, e.g. `x` for a failed command.
     mark: str = " "
+    /// A file row: this path, shortened in its middle, comes before `text`.
+    path: str = ""
+    /// The color of the path, from `LS_COLORS`.
+    color: Option<tui.Style> = .None
+    /// `text` from this byte on is a command line, to be colored.
+    code: Option<u64> = .None
+    /// `detail` may be cut to the cells that `text` leaves free.
+    trim: bool = false
 }
 
 pub struct Hint {
@@ -49,6 +57,11 @@ pub struct Hint {
 
 pub struct Panel {
     number: str = "01"
+    /// Where a file or content search looks, and the folder it was opened in when that differs; shown in the head.
+    scope: str = ""
+    from: str = ""
+    /// A limit cut the listing.
+    truncated: bool = false
     title: str
     japanese: str
     tabs: Vec<str> = []
@@ -138,12 +151,29 @@ priv fn plate(c: Palette, colors: Colors) -> tui.Style {
     }
 }
 
+priv const MORE_FILES: str = " more files not shown"
+
+/// "from → scope" in `room` cells, or the scope alone when both cannot be read.
+priv fn head_path(from: str, scope: str, room: u64) -> str {
+    if from.is_empty() || room < 21 { return shorten_path(scope, room) }
+    let half = (room - 3) / 2
+    let start = shorten_path(from, std.num.max(half, room - 3 - std.num.min(room - 3, text_width(scope))))
+    "$start → ${shorten_path(scope, room - 3 - text_width(start))}"
+}
+
 priv fn head(f: Panel, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
     let line: Vec<Span> = []
     let left = width
     put(mut line, mut left, " ${f.number} ${f.title.upper()} ", plate(c, colors))
     let count = "${f.matched ?? f.items.len()}/${f.total}"
     let room = text_width(count) + 1
+    if f.truncated && left >= text_width(MORE_FILES) + room {
+        room += text_width(MORE_FILES)
+    }
+    let marker = f.truncated && room > text_width(count) + 1
+    if !f.scope.is_empty() && left > room + 6 {
+        put(mut line, mut left, " ${head_path(f.from, f.scope, left - room - 2)}", tui.Style { bold: true })
+    }
     let tabs_width: u64 = 0
     for i in 0..f.tabs.len() { tabs_width += text_width(f.tabs[i]) + 3 }
     // The Japanese name goes before the tabs do.
@@ -165,6 +195,7 @@ priv fn head(f: Panel, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
     }
     if room <= left {
         pad(mut line, mut left, left - room, tui.Style {})
+        if marker { put(mut line, mut left, MORE_FILES, tui.Style { foreground: c.accent, bold: true }) }
         put(mut line, mut left, " $count", muted(c))
     }
     line
@@ -201,28 +232,64 @@ priv fn row(item: Item, current: bool, width: u64, c: Palette, colors: Colors) -
     put(mut line, mut left, if mark.is_empty() { " " } else { mark.clone() }, base)
     put(mut line, mut left, " ", base)
     let detail = clean(item.detail)
-    let whole = clean(item.text)
-    let with_detail = !detail.is_empty() && text_width(whole) + text_width(detail) + 3 <= left
-    let room = if with_detail { left - text_width(detail) - 3 } else if left > 0 { left - 1 } else { 0 }
-    let shown = cut(whole, room)
-    // Ranges are bytes of the stored text, so they apply only when cleaning changed nothing.
-    let at: u64 = 0
-    if whole == item.text {
-        let kept = if shown.len() == whole.len() { shown.len() } else if shown.len() >= 3 { shown.len() - 3 } else { 0 }
-        for (lo, hi) in item.matches {
-            if lo < at || hi <= lo || hi > kept || !shown.is_char_boundary(lo) || !shown.is_char_boundary(hi) { continue }
-            put(mut line, mut left, shown[at..lo].clone(), base)
-            put(mut line, mut left, shown[lo..hi].clone(), hit)
-            at = hi
-        }
+    let body = clean(item.text)
+    if item.trim {
+        // The command comes first; a description of a few letters says nothing.
+        let free = if left > text_width(body) + 3 { left - text_width(body) - 3 } else { 0 }
+        detail = if free >= 12 { cut(detail, free) } else { "" }
     }
-    put(mut line, mut left, shown[at..shown.len()].clone(), base)
+    let with_detail = !detail.is_empty() && text_width(body) + text_width(detail) + 3 <= left
+    let room = if with_detail { left - text_width(detail) - 3 } else if left > 0 { left - 1 } else { 0 }
+    if !item.path.is_empty() {
+        // The match text never takes the path's share of the row.
+        let path = shorten_path(item.path, if body.is_empty() { room } else { room / 2 })
+        let style = if current || colors == .Plain { base } else { item.color ?? tui.Style {} }
+        room -= std.num.min(room, text_width(path))
+        put(mut line, mut left, path, style)
+    }
+    let shown = cut(body, room)
+    paint_text(mut line, mut left, item, shown, body, base, hit, current, colors)
     if with_detail {
         pad(mut line, mut left, left - text_width(detail) - 1, base)
         put(mut line, mut left, detail, quiet)
     }
     if current { pad(mut line, mut left, left, base) }
     line
+}
+
+/// `shown` with its command colors and its matches.
+priv fn paint_text(mut line: Vec<Span>, mut left: u64, item: Item, shown: str, body: str, base: tui.Style, hit: tui.Style, current: bool, colors: Colors) {
+    // Ranges are bytes of the stored text, so they apply only when cleaning changed nothing.
+    let same = body == item.text
+    let kept = if shown.len() == body.len() { shown.len() } else if shown.len() >= 3 { shown.len() - 3 } else { 0 }
+    let code: Vec<Styled> = []
+    let from: u64 = 0
+    if item.code is .Some(at) && same && !current && colors != .Plain && at <= body.len() {
+        from = at
+        code = code_styles(body[at..body.len()].clone())
+    }
+    let cuts: Vec<u64> = [0, shown.len()]
+    for (lo, hi) in item.matches {
+        if same && lo < hi && hi <= kept { cuts.push(lo); cuts.push(hi) }
+    }
+    for i in 0..code.len() {
+        if from + code[i].lo < kept { cuts.push(from + code[i].lo) }
+        if from + code[i].hi < kept { cuts.push(from + code[i].hi) }
+    }
+    cuts.sort()
+    let at: u64 = 0
+    for next in cuts {
+        if next <= at || next > shown.len() || !shown.is_char_boundary(next) { continue }
+        let style = base
+        for i in 0..code.len() {
+            if at >= from + code[i].lo && at < from + code[i].hi { style = code[i].style }
+        }
+        for (lo, hi) in item.matches {
+            if same && at >= lo && at < hi && hi <= kept { style = hit }
+        }
+        put(mut line, mut left, shown[at..next].clone(), style)
+        at = next
+    }
 }
 
 /// `termup`'s segments, running left to right one step a beat.
@@ -263,7 +330,10 @@ pub fn frame(f: Panel, width: u64, height: u64, colors: Colors, beat: u64) -> Ve
     if height >= 3 { out.push(head(f, width, c, colors)) }
     out.push(query_line(f.query, width, c))
     let space = list_rows(height)
-    let noted = !f.note.is_empty() && space > 2
+    let note = f.note.clone()
+    // A narrow head has no room for the warning, so it takes the note line.
+    if f.truncated && (out.is_empty() || !line_text(out[0].clone()).contains(MORE_FILES)) { note = "${MORE_FILES.trim()}" }
+    let noted = !note.is_empty() && space > 2
     let rows = if noted { space - 1 } else { space }
     let end = if f.busy && rows > 0 { rows - 1 } else { rows }
     // The cursor row stays in view: the list scrolls once the cursor passes its end.
@@ -280,7 +350,7 @@ pub fn frame(f: Panel, width: u64, height: u64, colors: Colors, beat: u64) -> Ve
     if noted {
         let line: Vec<Span> = []
         let left = width
-        put(mut line, mut left, "   ${cut(clean(f.note), if width > 3 { width - 3 } else { 0 })}", muted(c))
+        put(mut line, mut left, "   ${cut(clean(note), if width > 3 { width - 3 } else { 0 })}", muted(c))
         out.push(line)
     }
     if height >= 5 { out.push(foot(f.hints, width, c)) }

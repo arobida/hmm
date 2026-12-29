@@ -1,0 +1,124 @@
+// The menu of `hmm` with no arguments (smcli's menu.rs). It returns the words of a normal command.
+namespace hmm
+
+priv struct MenuItem {
+    title: str
+    detail: str
+    command: str
+    /// Asked for before the command runs.
+    prompt: str = ""
+}
+
+priv fn menu_items() -> Vec<MenuItem> {
+    [
+        MenuItem { title: "Search history", detail: "by words and meaning", command: "search", prompt: "search for" },
+        MenuItem { title: "Suggest", detail: "next command for this folder", command: "pick" },
+        MenuItem { title: "Show history", detail: "stored commands", command: "history" },
+        MenuItem { title: "Choose keys and model", detail: "init", command: "init" },
+        MenuItem { title: "Shell integration", detail: "print the hooks", command: "shell-init" },
+        MenuItem { title: "Import history", detail: "from a .jsonl file", command: "import", prompt: "path to .jsonl" },
+        MenuItem { title: "Rebuild search index", detail: "reindex", command: "reindex" },
+        MenuItem { title: "Check health", detail: "paths, database, models", command: "health" },
+        MenuItem { title: "Manage indexes", detail: "list and remove", command: "indexes" },
+        MenuItem { title: "Help", detail: "command-line usage", command: "help" },
+    ]
+}
+
+/// The command line of a menu entry. `input` answers its prompt, `shell` is `$SHELL`.
+pub fn menu_arguments(command: str, input: str, shell: str, home: str) -> Vec<str> {
+    let out: Vec<str> = [command.clone()]
+    if command == "search" {
+        // "--" keeps words like -r from being read as options.
+        out.push("--")
+        for word in std.text.split_whitespace(input) { out.push(word.clone()) }
+    } else if command == "import" {
+        out.push("jsonl")
+        out.push(if input == "~" || input.starts_with("~/") { "$home${input[1..input.len()]}" } else { input.clone() })
+    } else if command == "pick" {
+        out.push("--suggest")
+    } else if command == "shell-init" {
+        let parts = shell.split("/")
+        let name = parts[parts.len() - 1].clone()
+        out.push(if name == "bash" || name == "fish" { name } else { "zsh" })
+    }
+    out
+}
+
+priv struct Menu {
+    cursor: u64 = 0
+    /// The entry whose prompt is open, plus one.
+    asking: u64 = 0
+    input: str = ""
+}
+
+priv fn menu_view(m: Menu) -> Panel {
+    let entries = menu_items()
+    let items: Vec<Item> = []
+    for e in entries { items.push(Item { text: e.title.clone(), detail: e.detail.clone() }) }
+    let asking = m.asking > 0
+    Panel {
+        title: "menu",
+        japanese: "命令",
+        query: m.input.clone(),
+        items: move items,
+        cursor: m.cursor,
+        total: entries.len(),
+        note: if asking { "type the ${entries[m.asking - 1].prompt}, then Enter" } else { "" },
+        hints: [Hint { key: "⏎", label: "run" }, Hint { key: "ESC", label: if asking { "back" } else { "cancel" } }],
+    }
+}
+
+priv fn menu_key(mut m: Menu, event: terminal.Event) -> Flow {
+    let asking = m.asking > 0
+    if event is terminal.Event.Paste { .. } { return .Stay }
+    let .Key { code, mods, .. } = event else { return .Stay }
+    let ctrl = mods & 4 != 0
+    let count = menu_items().len()
+    if code == terminal.KEY_ESCAPE || (ctrl && code == 'd') {
+        if !asking { return .Cancel }
+        m.asking = 0
+        m.input = ""
+    } else if code == terminal.KEY_ENTER {
+        if asking { return if m.input.trim().is_empty() { .Stay } else { .Done } }
+        if menu_items()[m.cursor].prompt.is_empty() { return .Done }
+        m.asking = m.cursor + 1
+    } else if !asking {
+        if code == terminal.KEY_UP && m.cursor > 0 { m.cursor -= 1 }
+        if code == terminal.KEY_DOWN && m.cursor + 1 < count { m.cursor += 1 }
+    } else if code == terminal.KEY_BACKSPACE || (ctrl && code == 'h') {
+        let end = m.input.len()
+        if end > 0 {
+            end -= 1
+            while !m.input.is_char_boundary(end) { end -= 1 }
+            m.input = m.input[0..end].clone()
+        }
+    } else if ctrl && code == 'u' {
+        m.input = ""
+    } else if !ctrl && mods & 2 == 0 && code >= 32 && code != 127 && !(code >= 0xE000 && code <= 0xF8FF) {
+        let letter = if code < 128 && mods & 1 != 0 { std.text.ascii_upper(code.to_u8()).to_u32() } else { code }
+        let bytes: Vec<u8> = []
+        push_utf8(mut bytes, letter)
+        m.input.push(std.text.from_utf8(bytes) ?? "")
+    }
+    .Stay
+}
+
+priv fn menu_handle(mut m: Menu, move input: Input<u8>) -> Flow {
+    match move input {
+        .Term(event) => menu_key(mut m, event),
+        .Data(_) => .Stay,
+    }
+}
+
+/// Shows the menu. The words are empty when the user cancels.
+pub fn run_menu(shell: str, home: str) -> (ScreenEnd, Vec<str>) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let menu = Menu {}
+    let inbox = std.sync.Shared.new_mutex<Vec<u8>>([])
+    defer std.sync.Shared.release_mutex(move inbox)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let end = run_screen(mut menu, 14, { m => menu_view(m) }, { mut m, move i => menu_handle(mut m, move i) }, inbox, wake)
+    if end != .Done { return (end, []) }
+    let entries = menu_items()
+    (end, menu_arguments(entries[menu.cursor].command, menu.input.trim().clone(), shell, home))
+}

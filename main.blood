@@ -13,6 +13,7 @@ priv enum CliError {
     SameDatabase,
     BadTime { value: str },
     BadKeys,
+    BadIgnoreFile,
     NotATerminal,
     NoTerminal,
 }
@@ -464,12 +465,26 @@ priv fn run_health(json: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
     if ok { 0 } else { 1 }
 }
 
+priv fn ignore_patterns(config: Config) -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError, CliError } {
+    let path = config_path()?
+    let home = home_folder()
+    let found: Option<str> = try ignore_text(config, path, home)
+    let .Some(text) = move found else { fail CliError.BadIgnoreFile }
+    text
+}
+
+/// A home reached through a symlink still bounds the scope, which holds resolved paths.
+priv fn real_folder(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { std.sys.IoError {} => path.clone() }
+}
+
 priv fn home_folder() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? ""
 }
 
-/// The exit status is smcli's: 0 with the choice on stdout, 1 when the history picker is
-/// cancelled, and 0 with no output when the examples are cancelled. 13 is an example chosen
+/// The exit status is smcli's: 0 with the choice on stdout, 1 when the picker is cancelled,
+/// and 0 with no output when the examples are cancelled. 10 is a quoted path to insert at the
+/// cursor, 11 a command to edit at its `@`, 12 a folder to go to, and 13 an example chosen
 /// inside the history picker: the shell then puts the cursor on its first `@`.
 priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, ConfigError, CliError, bsqlite.Error, StoreError, RankError } {
     let config = load_settings()?
@@ -480,9 +495,13 @@ priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Acco
         line = std.sys.Env.var("HMM_LBUFFER") ?? ""
         if query.is_empty() { query = (std.sys.Env.var("HMM_TLDR_QUERY") ?? "").trim().clone() }
     }
+    let files = mode == "files" || mode == "grep"
+    let shell = std.sys.Env.var("HMM_SHELL") ?? ""
+    let before = std.sys.Env.var("HMM_LBUFFER")
+    if files { query = std.sys.Env.var("HMM_FILES_QUERY") ?? "" }
     let database = database_path()?
     let first: Vec<PickRow> = []
-    if !examples && std.sys.Fs.exists(database)? {
+    if !examples && !files && std.sys.Fs.exists(database)? {
         let db = open_history()?
         defer bsqlite.Database.close(move db)
         first = pick_history(mut db, .Some(PICK_FIRST))?
@@ -508,14 +527,29 @@ priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Acco
         off: parse_ranking_off(std.sys.Env.var("HMM_RANKING_OFF") ?? "")?,
         now,
         line: move line,
+        home: home_folder(),
+        user_ignore: ignore_patterns(config)?,
     }
-    let start: PickMode = if examples { .Examples } else if mode == "suggest" { .Suggest } else { .History }
-    let home = home_folder()
-    let (end, chosen) = run_pick(setup, start, query, move first, home)
+    let start: PickMode = if examples { .Examples } else if mode == "suggest" { .Suggest } else if mode == "files" { .Files } else if mode == "grep" { .Grep } else { .History }
+    let colors = config.at_completion_ls_colors && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let state = FileState {
+        scope: initial_scope(directory),
+        cwd: directory.clone(),
+        home: real_folder(home_folder()),
+        kind: start_kind(database, before ?? "", shell)?,
+        ctrl_t: config.ctrl_t_key,
+        ctrl_g: config.ctrl_g_key,
+        line: std.sys.Env.var("HMM_FILES_LINE") ?? "",
+        ls: if colors { .Some(LsColors.parse(std.sys.Env.var("LS_COLORS") ?? "")) } else { .None },
+    }
+    let (end, chosen) = run_pick(setup, start, query, move first, move state)
     if end == .NoTerminal { fail CliError.NoTerminal }
     let .Some(picked) = move chosen else { return if examples { 0 } else { 1 } }
-    write("${picked.text}\n")?
-    if picked.mode == .Examples { return if examples { 0 } else { 13 } }
+    if picked.mode == .Files || picked.mode == .Grep { return insert_file(picked, directory, before, shell)? }
+    if picked.mode == .Examples {
+        write("${picked.text}\n")?
+        return if examples { 0 } else { 13 }
+    }
     // The choice is already printed; a failure to learn from it must not undo that.
     try {
         let filter = filter_of(load_settings()?)?
@@ -525,7 +559,130 @@ priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Acco
     } catch {
         _ => std.sys.Stdio.eprintln("hmm: the choice was not remembered"),
     }
+    if picked.edit {
+        if edit_paths(database, picked, directory, shell)? is .Some(made) {
+            write("${made.text[0..made.cursor]}\x1f${made.text[made.cursor + 1..made.text.len()]}")?
+            return 11
+        }
+    }
+    write("${picked.text}\n")?
     0
+}
+
+/// Folders only after a folder command, else what the last runs of the program named most.
+priv fn start_kind(database: str, before: str, shell: str) -> ScanMode needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError, std.sys.IoError } {
+    let .Some(command) = last_command_word(before, shell) else { return .All }
+    let parts = command.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let none: [(u64, u64)] = []
+    if completion_mode(.Some(name.clone()), none) == .Dirs { return .Dirs }
+    if !std.sys.Fs.exists(database)? { return .All }
+    let db = open_store(database)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query_params("select command, expanded_command, directory from commands where deleted_at is null and (coalesce(expanded_command, command) like ? || ' %') order by started_at desc limit 200", [bsqlite.OwnedVal.Text(std.bytes.of_str(name))])?
+    let runs: Vec<(u64, u64)> = []
+    for i in 0..found.len() {
+        if runs.len() >= 20 { break }
+        let command = text_at(found, i, 0)?
+        let full = opt_text_at(found, i, 1)? ?? command
+        if program_of(full) != .Some(name.clone()) { continue }
+        let cwd = text_at(found, i, 2)?
+        let dirs: u64 = 0
+        let files: u64 = 0
+        let present = existing_words(full, cwd)
+        for path in path_arguments(full, "bash", { w => present.contains(w) }) {
+            let info = std.sys.Fs.stat(std.path.join(cwd, path)) catch { std.sys.IoError {} => continue }
+            if info.kind == .Dir { dirs += 1 } else { files += 1 }
+        }
+        runs.push((dirs, files))
+    }
+    completion_mode(.Some(name), runs.view_of())
+}
+
+/// The words of `command` that name something in `folder`.
+priv fn existing_words(command: str, folder: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    for word in shell_words(command) ?? [] {
+        if std.sys.Fs.exists(std.path.join(folder, word)) catch { std.sys.IoError {} => false } {
+            let _new = out.insert(word.clone())
+        }
+    }
+    out
+}
+
+/// The command with `@` for its paths, checked against the folder it last ran in.
+priv fn edit_paths(database: str, picked: Picked, directory: str, shell: str) -> Option<Placeholders> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let parts = command_parts(picked.key)
+    let folder = directory.clone()
+    let db = open_store(database)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query_params("select directory from commands where command = ? and deleted_at is null order by started_at desc limit 1", [bsqlite.OwnedVal.Text(std.bytes.of_str(parts.command))])?
+    if !found.is_empty() { folder = text_at(found, 0, 0)? }
+    let present = existing_words(picked.text, folder)
+    path_placeholders(picked.text, shell, { w => present.contains(w) })
+}
+
+/// Prints a chosen path quoted, or refuses where it could run code. A folder to go to is printed as it is.
+priv fn insert_file(picked: Picked, directory: str, before: Option<str>, shell: str) -> u8 needs { std.sys.Host, Accounts } fails { std.sys.IoError } {
+    let path = insert_path(picked.scope, picked.text, directory)
+    if picked.jump {
+        remember_file(picked, directory)
+        write("${std.path.join(picked.scope, picked.text)}\n")?
+        return 12
+    }
+    // Without a shell hook the words go to a pipe or a script, not to a prompt.
+    if !shell.is_empty() {
+        let typed = before ?? "\""
+        if !insertable(typed, shell) {
+            std.sys.Stdio.eprintln("hmm: not inserting a path inside an open quote or substitution, or after here-document syntax; finish the command first")
+            return 1
+        }
+    }
+    if !insertable_name(path) {
+        std.sys.Stdio.eprintln("hmm: cannot insert this name safely")
+        return 1
+    }
+    remember_file(picked, directory)
+    write("${quote_word(path, if shell.is_empty() { "bash" } else { shell })}\n")?
+    10
+}
+
+/// A failure to learn from a choice must not undo it.
+priv fn remember_file(picked: Picked, directory: str) needs { std.sys.Host, Accounts } {
+    try {
+        let filter = filter_of(load_settings()?)?
+        let db = open_history()?
+        defer bsqlite.Database.close(move db)
+        let _ = record_file_pick(mut db, picked, directory, filter, epoch_now())?
+    } catch {
+        _ => std.sys.Stdio.eprintln("hmm: the choice was not remembered"),
+    }
+}
+
+/// The paths for the `@` word of `HMM_LBUFFER`, quoted, one a line. Nothing where a path could run code.
+priv fn run_complete(word: str, limit: u64) -> u8 needs { std.sys.Host, Accounts } fails { std.sys.IoError, ConfigError, CliError, bsqlite.Error, StoreError } {
+    let .Some(typed) = at_word(word) else { return 1 }
+    let shell = std.sys.Env.var("HMM_SHELL") ?? "bash"
+    let line = std.sys.Env.var("HMM_LBUFFER") ?? ""
+    if !line.ends_with(word) { return 1 }
+    let before = line[0..line.len() - word.len()].clone()
+    if !insertable(before, shell) { return 1 }
+    let config = load_settings()?
+    let directory = working_directory(.None)?
+    let database = database_path()?
+    let (rows, _) = file_rows(database)
+    let mode = start_kind(database, before, shell)?
+    let found = complete_paths(CompletionRequest {
+        cwd: directory.clone(),
+        home: home_folder(),
+        word: move typed,
+        mode,
+        user_ignore: ignore_patterns(config)?,
+        picks: file_scores(rows.view_of(), directory, epoch_now()),
+        limit,
+    })
+    for path in found { write("${quote_word(path, shell)}\n")? }
+    if found.is_empty() { 1 } else { 0 }
 }
 
 priv fn ask_yes(question: str, current: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
@@ -543,6 +700,8 @@ priv fn choose_keys(mut config: Config) needs { std.sys.Stdio } fails { std.sys.
     config.left_key = ask_yes("Open history with Left on an empty line?", config.left_key)?
     config.right_key = ask_yes("Open suggestions with Right on an empty line?", config.right_key)?
     config.ctrl_o_key = ask_yes("Open command examples with Ctrl-O?", config.ctrl_o_key)?
+    config.ctrl_t_key = ask_yes("Search files with Ctrl-T?", config.ctrl_t_key)?
+    config.ctrl_g_key = ask_yes("Search file contents with Ctrl-G?", config.ctrl_g_key)?
 }
 
 priv fn run_init(keys: Option<str>, potion: Option<str>) needs { std.sys.Host, Accounts } fails { std.sys.IoError, std.Malformed, ConfigError, CliError } {
@@ -566,9 +725,6 @@ priv fn run_init(keys: Option<str>, potion: Option<str>) needs { std.sys.Host, A
         save_config(path, config)?
         write("Saved ${escape_controls(path)}.\n")?
     }
-    if config.ctrl_t_key || config.ctrl_g_key {
-        write("Ctrl-T and Ctrl-G stay unbound until hmm can search files.\n")?
-    }
     let shell = std.sys.Env.var("SHELL") ?? ""
     let parts = shell.split("/")
     let name = parts.get_cloned(parts.len() - 1) ?? ""
@@ -583,7 +739,7 @@ priv fn run_init(keys: Option<str>, potion: Option<str>) needs { std.sys.Host, A
     write("Add this line to $file if it is not there (hmm never edits it):\n  $line\n")?
 }
 
-priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError, RankError } {
+priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.os.Errno, ConfigError, RecordError, ShellError, CliError, bsqlite.Error, StoreError, ImportError, PruneError, RankError, std.json.Bad, mcp.Error, mcp.stdio.Error } {
     match action {
         .Help { topic } => write(help_text(topic))?,
         .Version => write("hmm $VERSION\n")?,
@@ -601,7 +757,13 @@ priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts, std.os.Lib
         .Indexes { prune, json } => run_indexes(prune, json)?,
         .Health { json } => return run_health(json)?,
         .Pick { mode, query } => return run_pick_command(mode, query)?,
+        .Complete { word, limit } => return run_complete(word, limit)?,
         .Init { keys, potion } => run_init(keys, potion)?,
+        .Mcp => {
+            let config = load_settings()?
+            return mcp_command(config.agent_access, load_engine(config)?, user_name())?
+        },
+        .Workflow { args } => return workflow_command(args, Accounts.isatty(0) == 1)?,
     }
     0
 }
@@ -613,7 +775,17 @@ priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
-        let action = parse_args(std.os.args()) catch {
+        let args = std.os.args()
+        // `hmm` alone on a terminal opens the command menu.
+        if args.is_empty() && Accounts.isatty(0) == 1 && Accounts.isatty(1) == 1 {
+            let shell = std.sys.Env.var("SHELL") ?? ""
+            let (end, chosen) = run_menu(shell, home_folder())
+            if end != .NoTerminal {
+                if chosen.is_empty() { return 0 }
+                args = chosen
+            }
+        }
+        let action = parse_args(args) catch {
             UsageError.Usage { message } => {
                 let _ = complain(message)
                 return 2
@@ -631,8 +803,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             ShellError.UnknownShell { shell } => complain("unknown shell '$shell'"),
             CliError.SameDatabase => complain("the source is the hmm database itself"),
             CliError.BadTime { value } => complain("invalid time: $value"),
+            CliError.BadIgnoreFile => complain("cannot read the config's ignoreFile"),
             CliError.BadKeys => complain("--keys takes up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o or none"),
-            CliError.NotATerminal => complain("hmm init --keys needs a terminal; pass --keys up,ctrl-r,left,right,ctrl-o"),
+            CliError.NotATerminal => complain("hmm init --keys needs a terminal; pass --keys up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o"),
             CliError.NoTerminal => complain("hmm pick needs a terminal"),
             bsqlite.Error.Busy => complain("the database is locked by another process; try again"),
             StoreError.NewerVersion { found, supported } => complain("the database version $found is newer than this hmm supports ($supported)"),
@@ -643,6 +816,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             ImportError.BadRecord { line, reason } => complain("bad record $line: $reason"),
             PruneError.NotErased => complain("rows are removed, but another process holds the database, so their text can remain in the -wal file; run 'hmm prune' again"),
             RankError.UnknownSignal { name } => complain("HMM_RANKING_OFF names an unknown signal '$name'"),
+            std.json.Bad { .. } => complain("a workflow file is not valid"),
+            mcp.Error { .. } => complain("the agent connection failed"),
+            mcp.stdio.Error { .. } => complain("the agent connection failed"),
             // Only bsqlite.Error remains.
             e => complain("database error: $e"),
         }
