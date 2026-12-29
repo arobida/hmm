@@ -6,6 +6,7 @@ synthetic history. A command that runs by mistake prints `ran-42`.
 
 Usage: python3 tests/picker.py --binary ./hmm [--shots DIR] [--only TEXT]   (standard library only)
 """
+import shells as installed
 import argparse, json, os, pty, re, select, shutil, signal, sqlite3, struct, subprocess, sys, tempfile
 import fcntl, termios, time, traceback
 
@@ -28,10 +29,10 @@ class ShellScreen(Screen):
 
 
 SHELLS = {
-    "zsh": ("zsh", "/bin/zsh", ["-f", "-i"]),
-    "bash5": ("bash", "/opt/homebrew/bin/bash", ["--noprofile", "--norc", "-i"]),
-    "bash3.2": ("bash", "/bin/bash", ["--noprofile", "--norc", "-i"]),
-    "fish": ("fish", "/opt/homebrew/bin/fish", ["--no-config", "-i"]),
+    "zsh": ("zsh", installed.ZSH, ["-f", "-i"]),
+    "bash5": ("bash", installed.BASH5, ["--noprofile", "--norc", "-i"]),
+    "bash3.2": ("bash", installed.BASH3, ["--noprofile", "--norc", "-i"]),
+    "fish": ("fish", installed.FISH, ["--no-config", "-i"]),
 }
 MODEL = os.environ.get("HMM_TEST_DENSE_MODEL", os.path.expanduser("~/Dev/Apps/smcli/models/blink-shell"))
 KEYS = {"upKey": True, "ctrlRKey": True, "ctrlOKey": True, "leftKey": True, "rightKey": True, "ctrlTKey": True, "ctrlGKey": True}
@@ -849,7 +850,7 @@ def content_no_orphan(ctx, shell):
         os.makedirs(os.path.join(work, "bin"))
         script = os.path.join(work, "bin", "rg")
         with open(script, "w") as out:
-            out.write(f"#!/bin/sh\necho $$ >> {work}/pids\nsleep 0.4\nexec /opt/homebrew/bin/rg \"$@\"\n")
+            out.write(f"#!/bin/sh\necho $$ >> {work}/pids\nsleep 0.4\nexec {installed.RG} \"$@\"\n")
         os.chmod(script, 0o755)
     work = {}
     def make(path):

@@ -5,6 +5,7 @@ Each shell runs the quoted word as a script and as typed interactive input, with
 HOME without startup files. Harmless `touch` markers show whether a name ran as code.
 Usage: python3 tests/quoting.py   (standard library only)
 """
+import shells as installed
 import os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -52,12 +53,16 @@ CONTEXTS = [
 def shells():
     found = []
     for label, path, flags in (
-        ("zsh", "/bin/zsh", ["-f"]),
-        ("bash", "/bin/bash", ["--norc", "--noprofile"]),
-        ("bash", shutil.which("bash", path="/opt/homebrew/bin:/usr/local/bin"), ["--norc", "--noprofile"]),
-        ("fish", shutil.which("fish", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin"), ["--no-config"]),
+        ("zsh", installed.ZSH, ["-f"]),
+        ("bash 3", installed.BASH3, ["--norc", "--noprofile"]),
+        ("bash", installed.BASH5, ["--norc", "--noprofile"]),
+        ("fish", installed.FISH, ["--no-config"]),
     ):
-        if not path or not os.path.exists(path):
+        if not path and label == "bash 3":  # Only macOS still ships it.
+            print("SKIP bash 3")
+            continue
+        label = label.split()[0]
+        if not path:
             sys.exit(f"missing shell: {label}")
         version = subprocess.run([path, "--version"], capture_output=True, text=True).stdout.split("\n")[0]
         found.append((label, path, flags, version))

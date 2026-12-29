@@ -5,6 +5,7 @@ A fake `hmm` logs what the hooks send. Every shell gets an empty environment wit
 and HISTFILE, so no startup file or history of the user is read. `--binary PATH` takes the hooks from
 `PATH shell-init SHELL`; without it a wrapper around shell.blood is built.
 """
+import shells as installed
 import argparse
 import contextlib
 import json
@@ -23,11 +24,11 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 VARIANTS = {
-    "zsh": ("zsh", ["/bin/zsh", "/opt/homebrew/bin/zsh", "/usr/bin/zsh"]),
-    "bash3.2-debug": ("bash", ["/bin/bash"]),
-    "bash5-ps0": ("bash", ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]),
-    "bash5-preexec": ("bash", ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]),
-    "fish": ("fish", ["/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"]),
+    "zsh": ("zsh", [installed.ZSH]),
+    "bash3.2-debug": ("bash", [installed.BASH3]),
+    "bash5-ps0": ("bash", [installed.BASH5]),
+    "bash5-preexec": ("bash", [installed.BASH5]),
+    "fish": ("fish", [installed.FISH]),
 }
 WRAPPER = """namespace hmm
 

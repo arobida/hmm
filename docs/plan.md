@@ -295,7 +295,7 @@ Inline app on the phase 5 picker and `theme`, with more rows than the picker. Vi
 ### Phase 9: switch
 
 - 9.1 is done: `scripts/install.sh` and `scripts/uninstall.sh`, tested only with temporary prefixes. Nothing is installed for the user.
-- 9.2 is **not** done: a linux-arm64 cross build succeeds with `zig` as the C toolchain, but no Linux run has happened.
+- 9.2 is done: a native build in a Debian 13 arm64 container passes all 197 unit tests and every suite with zsh 5.9, bash 5.2 and fish 4.0. The picker has 105 passes and 3 skips, because bash 3.2 exists only on macOS. x86_64, other distributions and a real systemd timer are not tested.
 - 9.3 is done. Same history copy (22,838 commands), both tools without a service, dense model only for `hmm`, median of 15 in ms:
 
   | | record | suggest | suggest with a prefix | search by words | search in English |

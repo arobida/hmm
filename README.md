@@ -3,7 +3,7 @@
 `hmm` is a shell history tool for zsh, bash and fish. It records each command with its folder and exit status.
 It searches the history by words and by meaning, suggests the next command and shows command examples.
 It puts a command at the prompt. It does not run it, except a workflow that you start or schedule.
-It is written in [Blood](https://github.com/anomalyco/blood) and runs on macOS. A Linux build compiles, but nobody has run it yet.
+It is written in [Blood](https://github.com/anomalyco/blood) and runs on macOS and Linux. It is tested on macOS and on Debian 13 (arm64).
 
 ## Install
 

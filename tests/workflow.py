@@ -4,6 +4,7 @@
 Every run gets a temporary HOME and XDG folders. `launchctl` and `systemctl` are fakes that only log
 their arguments, so no job is ever loaded.
 """
+import shells as installed
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli  # noqa: E402  the Home helper
 import mcp  # noqa: E402  the build step
 
-SHELLS = [s for s in ("/bin/zsh", "/bin/bash", "/opt/homebrew/bin/bash", "/opt/homebrew/bin/fish",
-                      shutil.which("fish"), shutil.which("zsh")) if s and os.path.exists(s)]
-SHELLS = list(dict.fromkeys(SHELLS))
+SHELLS = [s for s in (installed.ZSH, installed.BASH3, installed.BASH5, installed.FISH) if s]
 HOSTILE = ["$(touch x)", "'; touch x", "a\nb; touch x", "`touch x`", "\\", "a'b\"c", "$HOME", "-n", "--", "",
            "*", "~", "=ls", "%s", "é \t\x1b[31m", "x\\'; touch x; '", "(touch x)", "{a,b}", "!!", "#c", "\x01f", "& touch x |"]
 

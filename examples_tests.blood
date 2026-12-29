@@ -108,11 +108,11 @@ test "installed programs are executables on PATH and history names" {
         let c = load_examples("data", tmp.path(), "osx")?
         // Not executable, a folder, and a relative folder.
         assert installed_programs(c, "${tmp.path()}:bin:", []).is_empty()
-        let found = installed_programs(c, "/bin:${tmp.path()}", ["jq", "no-such-program"])
+        // Its own executable, because the programs in /bin differ between systems.
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${tmp.path()}/ls"), .CreateNew, 493)?)?
+        let found = installed_programs(c, tmp.path(), ["jq", "no-such-program"])
         assert found.contains("ls") && found.contains("jq") && !found.contains("git")
         assert !found.contains("no-such-program")
-        // /usr/bin is not on this PATH.
-        assert !found.contains("awk")
     }
 }
 

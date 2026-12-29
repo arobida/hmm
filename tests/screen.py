@@ -4,6 +4,7 @@
 The demo is built in a temporary package; it is not an hmm command.
 Usage: python3 tests/screen.py [--shots DIR]   (standard library only)
 """
+import shells as installed
 import codecs, fcntl, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile
 import termios, time, unicodedata
 
@@ -259,7 +260,7 @@ class Term:
         if self.pid == 0:
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             self.winsize(0, cols, rows)
-            os.execve("/bin/zsh", ["zsh", "-f", "-c", script], full)
+            os.execve(installed.ZSH, ["zsh", "-f", "-c", script], full)
 
     def winsize(self, fd, cols, rows):
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
