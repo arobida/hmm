@@ -289,6 +289,11 @@ Inline app on the phase 5 picker and `theme`, with more rows than the picker. Vi
 
 ### Phase 9: switch
 
+- 9.1 is done: `scripts/install.sh` and `scripts/uninstall.sh`, tested only with temporary prefixes. Nothing is installed for the user.
+- 9.2 is **not** done: a linux-arm64 cross build succeeds with `zig` as the C toolchain, but no Linux run has happened.
+- 9.3 to 9.5 are open. 9.4 and 9.5 need the user.
+- License lines that could not be confirmed are marked in `THIRD_PARTY_NOTICES.md`. Settle them before publishing.
+
 | Task | Done when |
 |---|---|
 | 9.1 Install and uninstall scripts, third-party notices | A clean account can install, use and remove `hmm` |

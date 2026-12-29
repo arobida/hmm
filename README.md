@@ -3,7 +3,7 @@
 `hmm` is a shell history tool for zsh, bash and fish. It records each command with its folder and exit status.
 It searches the history by words and by meaning, suggests the next command and shows command examples.
 It puts a command at the prompt. It does not run it, except a workflow that you start or schedule.
-It is written in [Blood](https://github.com/anomalyco/blood) and runs on macOS and Linux.
+It is written in [Blood](https://github.com/anomalyco/blood) and runs on macOS. A Linux build compiles, but nobody has run it yet.
 
 ## Install
 
@@ -30,7 +30,8 @@ It uses no network and no `sudo`, and it changes no shell file. Run it again to 
 
 3. Optional: choose picker keys with `hmm init`, or turn them all on:
    `hmm init --keys up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o`
-4. Optional: `hmm reindex --download` downloads the `minishlab/shimmer` model from huggingface.co for better search.
+4. Optional: `hmm reindex --download` downloads the `minishlab/shimmer` model from huggingface.co.
+   Search then also matches with that model. It did not improve the results in our benchmark, and it adds 15 to 35 ms.
    No other command uses the network by itself.
 
 ## Commands
