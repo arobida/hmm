@@ -1,0 +1,41 @@
+namespace hmm
+
+priv fn agent_command(command: str, directory: str, at: f64) -> Command {
+    Command {
+        uuid: command.clone(),
+        session: Session { id: "s", user: "u", host: "h", shell: "zsh" },
+        started_at: at,
+        directory: directory.clone(),
+        command: command.clone(),
+        exit_code: 0,
+    }
+}
+
+test "agents get only rows that every current pattern allows" {
+    let filter = CaptureFilter.new(["^private"], ["/hidden"], true)?
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+    let rows: Vec<Command> = [
+        agent_command("git status", "/hidden/a", 3.0),
+        agent_command("git status", "/w", 2.0),
+        agent_command("echo $token", "/w", 1.0),
+        agent_command("private thing", "/w", 1.0),
+        agent_command("only here", "/hidden", 1.0),
+    ]
+    let alias = agent_command("g", "/w", 1.0)
+    alias.expanded_command = .Some("git push $token")
+    rows.push(move alias)
+    let noted = agent_command("ls", "/w", 1.0)
+    noted.intent = .Some("private plan")
+    rows.push(move noted)
+    let allowed = agent_rows(rows, filter)?
+    assert allowed.len() == 1
+    let picked = agent_pick(["only here", "git status", "ls", "never ran"], allowed, 10)
+    assert picked.len() == 1
+    assert picked[0].directory == "/w"
+}
+
+test "the row limit holds" {
+    let filter = CaptureFilter.new([], [], true)?
+    let allowed = agent_rows([agent_command("a", "/", 1.0), agent_command("b", "/", 1.0)], filter)?
+    assert agent_pick(["a", "b"], allowed, 1).len() == 1
+}

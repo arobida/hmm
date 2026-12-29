@@ -1,0 +1,990 @@
+/// `hmm workflow`: saved command chains. A workflow is the only thing hmm ever runs, and only when
+/// the user starts or schedules it. Nothing here is reachable from the MCP server.
+namespace hmm
+
+priv const LOG_TAIL_BYTES: u64 = 4_096
+priv const LOG_KEEP_BYTES: u64 = 65_536
+priv const USAGE: str = """
+    usage: hmm workflow save NAME [--last N] [--id ID]... [--force] [--] [STEP]...
+           hmm workflow list
+           hmm workflow show|edit|delete|unschedule|log NAME
+           hmm workflow run NAME [--dir DIR] [--yes] [--dry-run] [name=value]...
+           hmm workflow schedule NAME (--daily HH:MM | --weekly DAY HH:MM | --every 30m) [--dir DIR] [name=value]...
+    """
+
+@derive(Eq, Show)
+pub struct WorkflowError { pub message: str }
+
+/// The file `<name>.json`.
+@derive(std.Json)
+pub struct Workflow {
+    /// The shell that runs the steps: zsh, bash or fish.
+    pub shell: str
+    pub steps: Vec<str>
+}
+
+/// `{{name}}` or `{{name=default}}` at `lo..hi` of a step.
+pub struct Slot {
+    pub lo: u64
+    pub hi: u64
+    pub name: str
+    pub fallback: Option<str> = .None
+}
+
+@derive(Copy)
+pub enum When {
+    Daily { hour: u64, minute: u64 }
+    Weekly { day: u64, hour: u64, minute: u64 }
+    Every { minutes: u64 }
+}
+
+/// What a schedule writes and runs. `load` and `unload` are commands, program first.
+pub struct SchedulePlan {
+    pub paths: Vec<str>
+    pub texts: Vec<str>
+    pub load: Vec<Vec<str>>
+    pub unload: Vec<Vec<str>>
+}
+
+priv fn refuse(message: str) -> WorkflowError {
+    WorkflowError { message: message.clone() }
+}
+
+pub fn workflow_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") {
+        return false
+    }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parameter_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// Other braces, such as `{{.Names}}`, are left alone.
+pub fn slots(step: str) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    let from: u64 = 0
+    let n = step.len()
+    for i in 0..n {
+        if i < from || i + 2 >= n || step.byte(i) != '{' || step.byte(i + 1) != '{' {
+            continue
+        }
+        let at = i + 2
+        for j in i + 2..n {
+            if !parameter_byte(step.byte(j)) { break }
+            at = j + 1
+        }
+        if at == i + 2 || at >= n {
+            continue
+        }
+        let name = step[i + 2..at].clone()
+        let fallback: Option<str> = .None
+        let end = at
+        if step.byte(at) == '=' {
+            let rest = step[at + 1..n].clone()
+            let close = rest.find("}}") catch { NotFound => continue }
+            fallback = .Some(rest[0..close].clone())
+            end = at + 1 + close
+        }
+        if end + 1 >= n || step.byte(end) != '}' || step.byte(end + 1) != '}' {
+            continue
+        }
+        out.push(Slot { lo: i, hi: end + 2, name: move name, fallback: move fallback })
+        from = end + 2
+    }
+    out
+}
+
+/// Whether a quoted value after `before` stays one plain argument. `insertable` covers quotes;
+/// the rest are places where the shell reads the text again.
+pub fn safe_place(before: str, shell: str) -> bool {
+    if !insertable(before, shell) || before.ends_with("$") {
+        return false
+    }
+    // A quote inside a comment would mislead the quote scan above.
+    if before.starts_with("#") || before.contains(" #") || before.contains("\n#") || before.contains("\t#") || before.contains(";#") {
+        return false
+    }
+    let words = before.replace("\n", " ").replace(";", " ").replace("|", " ").replace("&", " ").replace("(", " ")
+    let interpreter = false
+    for word in words.split(" ") {
+        if word == "eval" || word == "let" {
+            return false
+        }
+        if word == "-c" && interpreter {
+            return false
+        }
+        if word.ends_with("sh") {
+            interpreter = true
+        }
+    }
+    true
+}
+
+/// The place check for every parameter of a step, with the earlier ones taken as plain words.
+priv fn check_step(step: str, shell: str) fails { WorkflowError } {
+    if step.trim().is_empty() {
+        fail refuse("a step is empty")
+    }
+    let before = ""
+    let from: u64 = 0
+    for slot in slots(step) {
+        before.push(step[from..slot.lo].clone())
+        if !safe_place(before, shell) {
+            fail refuse("parameter {{${slot.name}}} is in a place where a value cannot be quoted safely (inside quotes, a comment, brackets, eval or sh -c): $step")
+        }
+        before.push("x")
+        from = slot.hi
+    }
+}
+
+priv fn known_shell(shell: str) -> bool {
+    shell == "zsh" || shell == "bash" || shell == "fish"
+}
+
+priv fn check_workflow(flow: Workflow) fails { WorkflowError } {
+    if !known_shell(flow.shell) {
+        fail refuse("shell must be zsh, bash or fish")
+    }
+    if flow.steps.is_empty() {
+        fail refuse("a workflow needs at least one step")
+    }
+    for i in 0..flow.steps.len() {
+        check_step(flow.steps[i], flow.shell)?
+    }
+}
+
+/// Refuses what the capture filter would not record. The secrets filter is always on here.
+pub fn check_secret(step: str, directory: str, filter: CaptureFilter) fails { WorkflowError } {
+    if !CaptureFilter.allows(filter, step.trim(), directory) {
+        fail refuse("refused: a step looks like a secret or matches a history or directory filter. Nothing was saved.")
+    }
+}
+
+/// `value` as one argument. `quote_word` turns a leading `-` into `./-` for file names, so the
+/// dashes are quoted apart to keep the value as given.
+pub fn quote_value(value: str, shell: str) -> str {
+    let rest = value.clone()
+    let dashes = ""
+    while rest.starts_with("-") {
+        dashes.push("-")
+        rest = rest[1..rest.len()].clone()
+    }
+    if dashes.is_empty() {
+        return quote_word(value, shell)
+    }
+    if rest.is_empty() {
+        return "'$dashes'"
+    }
+    let quoted = quote_word(rest, shell)
+    "'$dashes'$quoted"
+}
+
+/// The command of each step, with every parameter replaced by its quoted value.
+pub fn fill_steps(flow: Workflow, values: Map<str, str>) -> Vec<str> fails { WorkflowError } {
+    check_workflow(flow)?
+    let out: Vec<str> = []
+    for i in 0..flow.steps.len() {
+        let step = flow.steps[i].clone()
+        let text = ""
+        let from: u64 = 0
+        for slot in slots(step) {
+            let value = values.lookup(slot.name.clone())
+            if value.is_none() {
+                value = slot.fallback.clone()
+            }
+            let .Some(given) = move value else { fail refuse("parameter ${slot.name} has no value") }
+            text.push(step[from..slot.lo].clone())
+            text.push(quote_value(given, flow.shell))
+            from = slot.hi
+        }
+        text.push(step[from..step.len()].clone())
+        out.push(move text)
+    }
+    out
+}
+
+/// The parameters without a default, in order of first use.
+priv fn needed(flow: Workflow, values: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..flow.steps.len() {
+        for slot in slots(flow.steps[i]) {
+            if slot.fallback.is_none() && !values.contains(slot.name.clone()) && !out.contains(slot.name) {
+                out.push(slot.name.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_values(flow: Workflow, args: Vec<str>) -> Map<str, str> fails { WorkflowError } {
+    let known: Set<str> = Set.new()
+    for i in 0..flow.steps.len() {
+        for slot in slots(flow.steps[i]) {
+            known.insert(slot.name.clone())
+        }
+    }
+    let out: Map<str, str> = Map.new()
+    for arg in args {
+        let at = arg.find("=") catch { NotFound => fail refuse("expected name=value, got $arg") }
+        let name = arg[0..at].clone()
+        if !known.contains(name) {
+            fail refuse("the workflow has no parameter $name")
+        }
+        out.insert(move name, arg[at + 1..arg.len()].clone())
+    }
+    out
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn parse_clock(text: str) -> (u64, u64) fails { WorkflowError } {
+    let parts = text.split(":")
+    if parts.len() != 2 {
+        fail refuse("a time is HH:MM")
+    }
+    let hour = std.num.parse_u64(parts[0]) catch { std.Malformed {} | std.Overflow {} => fail refuse("a time is HH:MM") }
+    let minute = std.num.parse_u64(parts[1]) catch { std.Malformed {} | std.Overflow {} => fail refuse("a time is HH:MM") }
+    if hour > 23 || minute > 59 {
+        fail refuse("a time is HH:MM")
+    }
+    (hour, minute)
+}
+
+pub fn parse_when(flag: str, first: str, second: str) -> When fails { WorkflowError } {
+    match flag {
+        "--daily" => {
+            let (hour, minute) = parse_clock(first)?
+            When.Daily { hour, minute }
+        },
+        "--weekly" => {
+            let days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+            let wanted: u64 = 7
+            for i in 0..days.len() {
+                if first == days[i] { wanted = i }
+            }
+            if wanted == 7 {
+                fail refuse("a day is sun, mon, tue, wed, thu, fri or sat")
+            }
+            let (hour, minute) = parse_clock(second)?
+            When.Weekly { day: wanted, hour, minute }
+        },
+        _ => {
+            let unit: u64 = if first.ends_with("h") { 60 } else { 1 }
+            if !first.ends_with("h") && !first.ends_with("m") {
+                fail refuse("an interval is like 30m or 2h")
+            }
+            let count = std.num.parse_u64(first[0..first.len() - 1]) catch { std.Malformed {} | std.Overflow {} => fail refuse("an interval is like 30m or 2h") }
+            if count == 0 || count > 10_000 {
+                fail refuse("an interval is like 30m or 2h")
+            }
+            When.Every { minutes: count * unit }
+        },
+    }
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn xml(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// One word of a systemd `ExecStart=` or `Environment=` line. `%` and `$` are its expansions.
+priv fn unit_word(text: str, command: bool) -> str {
+    let out = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+    if command {
+        out = out.replace("$", r"$$")
+    }
+    "\"$out\""
+}
+
+/// `argv` is the run command; `env` holds `NAME=value` entries. `base` is `~/Library/LaunchAgents`
+/// on macOS and the systemd user folder on Linux.
+pub fn schedule_plan(platform: str, base: str, name: str, at: When, argv: Vec<str>, env: Vec<str>) -> SchedulePlan fails { WorkflowError } {
+    for i in 0..argv.len() {
+        if has_control(argv[i]) {
+            fail refuse("a scheduled value or path cannot hold a newline or another control character")
+        }
+    }
+    for i in 0..env.len() {
+        if has_control(env[i]) {
+            fail refuse("a variable holds a control character: ${env[i]}")
+        }
+    }
+    if platform == "osx" {
+        let label = "hmm.workflow.$name"
+        let path = std.path.join(base, "$label.plist")
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+        text.push("  <key>Label</key><string>$label</string>\n  <key>ProgramArguments</key>\n  <array>\n")
+        for i in 0..argv.len() {
+            text.push("    <string>${xml(argv[i])}</string>\n")
+        }
+        text.push("  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n")
+        for i in 0..env.len() {
+            let cut = env[i].find("=") catch { NotFound => continue }
+            let variable = env[i][0..cut].clone()
+            let value = env[i][cut + 1..env[i].len()].clone()
+            text.push("    <key>${xml(variable)}</key><string>${xml(value)}</string>\n")
+        }
+        text.push("  </dict>\n")
+        match at {
+            .Every { minutes } => text.push("  <key>StartInterval</key><integer>${minutes * 60}</integer>\n"),
+            .Daily { hour, minute } => text.push("  <key>StartCalendarInterval</key>\n  <dict><key>Hour</key><integer>$hour</integer><key>Minute</key><integer>$minute</integer></dict>\n"),
+            .Weekly { day, hour, minute } => text.push("  <key>StartCalendarInterval</key>\n  <dict><key>Weekday</key><integer>$day</integer><key>Hour</key><integer>$hour</integer><key>Minute</key><integer>$minute</integer></dict>\n"),
+        }
+        text.push("</dict>\n</plist>\n")
+        return SchedulePlan {
+            paths: [path.clone()],
+            texts: [move text],
+            load: [["launchctl", "load", "-w", path.clone()]],
+            unload: [["launchctl", "unload", "-w", move path]],
+        }
+    }
+    let unit = "hmm-workflow-$name"
+    let service = "[Unit]\nDescription=hmm workflow $name\n\n[Service]\nType=oneshot\n"
+    for i in 0..env.len() {
+        service.push("Environment=${unit_word(env[i], false)}\n")
+    }
+    service.push("ExecStart=")
+    for i in 0..argv.len() {
+        if i > 0 { service.push(" ") }
+        service.push(unit_word(argv[i], true))
+    }
+    service.push("\n")
+    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let timer = "[Unit]\nDescription=hmm workflow $name\n\n[Timer]\n"
+    match at {
+        .Every { minutes } => timer.push("OnActiveSec=${minutes}min\nOnUnitActiveSec=${minutes}min\n"),
+        .Daily { hour, minute } => timer.push("OnCalendar=*-*-* ${two_digits(hour)}:${two_digits(minute)}:00\n"),
+        .Weekly { day, hour, minute } => timer.push("OnCalendar=${days[day]} *-*-* ${two_digits(hour)}:${two_digits(minute)}:00\n"),
+    }
+    timer.push("\n[Install]\nWantedBy=timers.target\n")
+    SchedulePlan {
+        paths: [std.path.join(base, "$unit.service"), std.path.join(base, "$unit.timer")],
+        texts: [move service, move timer],
+        load: [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "$unit.timer"]],
+        unload: [["systemctl", "--user", "disable", "--now", "$unit.timer"]],
+    }
+}
+
+priv fn home() -> str needs { std.sys.Env } fails { WorkflowError } {
+    let dir = std.sys.Env.var("HOME") ?? ""
+    if !dir.starts_with("/") {
+        fail refuse("HOME is not set")
+    }
+    dir
+}
+
+priv fn config_home() -> str needs { std.sys.Env } fails { WorkflowError } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        return dir
+    }
+    std.path.join(home()?, ".config")
+}
+
+priv fn workflows_dir() -> str needs { std.sys.Env } fails { WorkflowError } {
+    std.path.join(config_home()?, "hmm/workflows")
+}
+
+priv fn log_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    let database = database_path()?
+    std.path.join(std.path.parent(database) catch { NotFound => "." }, "workflows")
+}
+
+priv fn flow_path(name: str) -> str needs { std.sys.Env } fails { WorkflowError } {
+    if !workflow_name(name) {
+        fail refuse("a name has only a-z, 0-9, - and _, at most 64 characters: $name")
+    }
+    std.path.join(workflows_dir()?, "$name.json")
+}
+
+/// Mode 0700 for a new folder.
+priv fn private_dir(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? {
+        std.sys.Fs.make_dir_all(std.path.parent(folder) catch { NotFound => "." })?
+        std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { kind: .Exists, .. } => std.sys.Fs.make_dir_all(folder)?, _ => ? }
+    }
+}
+
+/// An atomic replace; the file is mode 0600.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    file.write_all(std.bytes.of_str(text).view_of()) catch {
+        e => {
+            file.abort()
+            fail e
+        },
+    }
+    file.commit()?
+}
+
+priv fn load_flow(name: str) -> Workflow needs { std.sys.Env, std.sys.Fs } fails { WorkflowError, std.sys.IoError, std.Malformed } {
+    let path = flow_path(name)?
+    if !std.sys.Fs.exists(path)? {
+        fail refuse("no workflow $name")
+    }
+    parse_flow(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn parse_flow(text: str) -> Workflow fails { WorkflowError } {
+    std.json.decode<Workflow>(text) catch { std.json.Bad { .. } => fail refuse("the workflow file is not valid: it needs \"shell\" and \"steps\"") }
+}
+
+pub fn flow_text(flow: Workflow) -> str fails { std.json.Bad } {
+    let text = std.json.format_pretty(std.json.encode(flow))?
+    text.push("\n")
+    text
+}
+
+priv fn current_filter() -> CaptureFilter needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, ConfigError, RecordError } {
+    let config = load_config(config_path()?)?
+    CaptureFilter.new(config.history_filter, config.cwd_filter, true)?
+}
+
+priv fn out_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())?
+}
+
+/// One line from stdin, without its newline. None at end of input.
+priv fn read_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buffer)?
+        let len = buffer.len()
+        if n == 0 && len == 0 {
+            return .None
+        }
+        if n == 0 || buffer.view_of()[len - 1] == '\n' {
+            break
+        }
+    }
+    let text = buffer.to_str()?
+    if text.ends_with("\n") {
+        text = text[0..text.len() - 1].clone()
+    }
+    .Some(move text)
+}
+
+priv fn confirm_flow(question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.eprintln("$question [y/N]")
+    let answer = read_line()? ?? ""
+    answer == "y" || answer == "Y" || answer == "yes"
+}
+
+/// The steps of history rows `ids`, or of the newest `last` rows, oldest first.
+priv fn history_steps(ids: Vec<str>, last: u64, filter: CaptureFilter) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { WorkflowError, std.sys.IoError, ConfigError, bsqlite.Error, StoreError } {
+    let database = database_path()?
+    if !std.sys.Fs.exists(database)? {
+        fail refuse("there is no history yet")
+    }
+    let db = open_store(database)?
+    defer bsqlite.Database.close(move db)
+    let rows = query_commands(mut db, Filter {})?
+    let picked: Vec<u64> = []
+    for id in ids {
+        let found = false
+        for i in 0..rows.len() {
+            if rows[i].uuid == id {
+                picked.push(i)
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail refuse("no history entry with id $id")
+        }
+    }
+    if last > 0 {
+        let session = std.sys.Env.var("HMM_SESSION")
+        let newest: Vec<u64> = []
+        for i in 0..rows.len() {
+            if newest.len() >= last { break }
+            if session is .Some(wanted) && !wanted.is_empty() && rows[i].session.id != wanted { continue }
+            if is_own_command(rows[i].command) { continue }
+            newest.push(i)
+        }
+        while newest.len() > 0 {
+            picked.push(newest.pop() catch { NotFound => break })
+        }
+    }
+    let out: Vec<str> = []
+    for i in picked {
+        check_secret(rows[i].command, rows[i].directory, filter)?
+        if rows[i].expanded_command is .Some(text) {
+            check_secret(text, rows[i].directory, filter)?
+        }
+        out.push(rows[i].command.clone())
+    }
+    out
+}
+
+priv fn save_flow(name: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { WorkflowError, std.sys.IoError, std.json.Bad, ConfigError, RecordError, bsqlite.Error, StoreError } {
+    let path = flow_path(name)?
+    let ids: Vec<str> = []
+    let given: Vec<str> = []
+    let last: u64 = 0
+    let force = false
+    let literal = false
+    let value_of = ""
+    for arg in args {
+        if value_of == "--id" {
+            ids.push(arg.clone())
+            value_of = ""
+        } else if value_of == "--last" {
+            last = std.num.parse_u64(arg) catch { std.Malformed {} | std.Overflow {} => fail refuse("--last needs a number") }
+            if last == 0 || last > 100 {
+                fail refuse("--last is 1 to 100")
+            }
+            value_of = ""
+        } else if literal {
+            given.push(arg.clone())
+        } else if arg == "--" {
+            literal = true
+        } else if arg == "--id" || arg == "--last" {
+            value_of = arg.clone()
+        } else if arg == "--force" {
+            force = true
+        } else if arg.starts_with("--") {
+            fail refuse("unknown option $arg")
+        } else {
+            given.push(arg.clone())
+        }
+    }
+    if !value_of.is_empty() {
+        fail refuse("$value_of needs a value")
+    }
+    let filter = current_filter()?
+    let steps: Vec<str> = []
+    if !ids.is_empty() || last > 0 {
+        steps = history_steps(ids, last, filter)?
+    }
+    for step in given {
+        check_secret(step, "/", filter)?
+        steps.push(step.clone())
+    }
+    if !force && std.sys.Fs.exists(path)? {
+        fail refuse("workflow $name exists; use --force to replace it")
+    }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    let parts = shell.split("/")
+    let base = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    let flow = Workflow { shell: if known_shell(base) { move base } else { "bash" }, steps: move steps }
+    check_workflow(flow)?
+    private_dir(workflows_dir()?)?
+    write_private(path, flow_text(flow)?)?
+    out_line("saved ${flow.steps.len()} steps to ${escape_controls(path)}")?
+}
+
+priv fn list_flows() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { WorkflowError, std.sys.IoError } {
+    let folder = workflows_dir()?
+    if !std.sys.Fs.exists(folder)? {
+        return
+    }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? {
+        let file = entry.name.clone()
+        if file.ends_with(".json") && workflow_name(file[0..file.len() - 5]) {
+            names.push(file[0..file.len() - 5].clone())
+        }
+    }
+    names.sort()
+    for i in 0..names.len() {
+        out_line(names[i])?
+    }
+}
+
+priv fn show_flow(name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { WorkflowError, std.sys.IoError, std.Malformed } {
+    let flow = load_flow(name)?
+    out_line("shell: ${escape_controls(flow.shell)}")?
+    for i in 0..flow.steps.len() {
+        out_line("${i + 1}. ${escape_controls(flow.steps[i])}")?
+    }
+}
+
+priv fn shell_program(shell: str) -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("SHELL") ?? ""
+    if own.ends_with("/$shell") { own } else { shell.clone() }
+}
+
+/// No startup files. `bash -p` also ignores `BASH_ENV`.
+priv fn shell_args(shell: str, step: str) -> Vec<str> {
+    match shell {
+        "zsh" => ["-f", "-c", step.clone()],
+        "fish" => ["--no-config", "-c", step.clone()],
+        _ => ["--noprofile", "--norc", "-p", "-c", step.clone()],
+    }
+}
+
+priv fn exit_of(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number < 127 { 128 + number } else { 255 },
+        .Unknown => 255,
+    }
+}
+
+/// The child shares hmm's process group, so Ctrl-C stops the step and hmm together.
+priv fn run_inherited(program: str, args: Vec<str>, directory: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let first = std.bytes.Bytes.new()
+    first.push_str(program)
+    argv.push(move first)
+    for arg in args {
+        let word = std.bytes.Bytes.new()
+        word.push_str(arg)
+        argv.push(move word)
+    }
+    let command = std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.in_dir(mut command, directory)
+    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }
+    exit_of(std.sys.run_raw_inherit(command, options)?)
+}
+
+/// The last lines of `path`, with each line passed through the secrets and history filters.
+priv fn masked_tail(path: str, filter: CaptureFilter) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    let take = std.num.min(size, LOG_TAIL_BYTES)
+    if take == 0 {
+        return ""
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, size - take, take)?
+    mask_lines(std.text.from_utf8_lossy(bytes.view_of()), filter, take < size)
+}
+
+pub fn mask_lines(text: str, filter: CaptureFilter, cut: bool) -> str {
+    let lines = text.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        // A cut first line can hold the end of a secret that no pattern matches.
+        if cut && i == 0 { continue }
+        out.push("  ")
+        out.push(CaptureFilter.mask(filter, lines[i]))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn append_log(path: str, entry: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    text.push(entry)
+    if text.len() > LOG_KEEP_BYTES {
+        let from = text.floor_char_boundary(text.len() - LOG_KEEP_BYTES)
+        text = text[from..text.len()].clone()
+    }
+    write_private(path, text)?
+}
+
+/// A run without a terminal: output goes to a private file, and its masked end to the log.
+priv fn run_logged(name: str, shell: str, commands: Vec<str>, directory: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, ConfigError, RecordError } {
+    let filter = current_filter()?
+    let folder = log_dir()?
+    private_dir(folder)?
+    let log = std.path.join(folder, "$name.log")
+    let output = std.path.join(folder, "$name.out")
+    write_private(output, "")?
+    defer (std.sys.Fs.remove(output) catch { std.sys.IoError {} => std.sys.Stdio.eprintln("hmm: could not remove the temporary output file") })
+    append_log(log, "start ${iso_millis(epoch_of(std.sys.Clock.wall()))}\n")?
+    let code: u8 = 0
+    for i in 0..commands.len() {
+        let command = std.sys.command(shell_program(shell))
+        command.args = shell_args(shell, commands[i])
+        command.cwd = directory.clone()
+        command.stdout = .File { path: output.clone(), append: true }
+        command.stderr = .MergeStdout
+        code = exit_of(std.sys.Process.run_status(command)?.status)
+        if code != 0 { break }
+    }
+    append_log(log, "${masked_tail(output, filter)?}end ${iso_millis(epoch_of(std.sys.Clock.wall()))} exit $code\n")?
+    code
+}
+
+priv fn chosen_dir(given: Option<str>) -> str needs { std.sys.Fs } fails { WorkflowError, std.sys.IoError } {
+    let wanted = given.clone() ?? "."
+    if !std.sys.Fs.exists(wanted)? {
+        fail refuse("no such folder: $wanted")
+    }
+    std.sys.Fs.resolve(wanted)?
+}
+
+priv fn run_flow(name: str, args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { WorkflowError, std.sys.IoError, std.Malformed, ConfigError, RecordError } {
+    let pairs: Vec<str> = []
+    let dir: Option<str> = .None
+    let yes = false
+    let dry = false
+    let scheduled = false
+    let take_dir = false
+    for arg in args {
+        if take_dir {
+            dir = .Some(arg.clone())
+            take_dir = false
+        } else if arg == "--dir" {
+            take_dir = true
+        } else if arg == "--yes" {
+            yes = true
+        } else if arg == "--dry-run" {
+            dry = true
+        } else if arg == "--scheduled" {
+            scheduled = true
+        } else if arg.starts_with("--") {
+            fail refuse("unknown option $arg")
+        } else {
+            pairs.push(arg.clone())
+        }
+    }
+    let flow = load_flow(name)?
+    check_workflow(flow)?
+    let values = parse_values(flow, pairs)?
+    for parameter in needed(flow, values) {
+        if !terminal || scheduled {
+            fail refuse("parameter $parameter has no value: give $parameter=VALUE")
+        }
+        std.sys.Stdio.eprintln("Value for $parameter:")
+        let .Some(value) = read_line()? else { fail refuse("no value for $parameter") }
+        values.insert(parameter.clone(), move value)
+    }
+    let commands = fill_steps(flow, values)?
+    let directory = chosen_dir(dir)?
+    if scheduled {
+        return run_logged(name, flow.shell, commands, directory)?
+    }
+    for i in 0..commands.len() {
+        out_line("${i + 1}. ${escape_controls(commands[i])}")?
+    }
+    if dry {
+        return 0
+    }
+    if !yes {
+        if !terminal {
+            fail refuse("not a terminal: use --yes to run without a question")
+        }
+        if !confirm_flow("Run these ${commands.len()} steps with ${flow.shell} in ${escape_controls(directory)}?")? {
+            return 1
+        }
+    }
+    for i in 0..commands.len() {
+        let code = run_inherited(shell_program(flow.shell), shell_args(flow.shell, commands[i]), directory)?
+        if code != 0 {
+            std.sys.Stdio.eprintln("hmm: step ${i + 1} of ${commands.len()} failed with exit code $code")
+            return code
+        }
+    }
+    0
+}
+
+/// Runs the editor on a copy; an invalid result never replaces the workflow.
+priv fn edit_flow(name: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WorkflowError, std.sys.IoError, std.Malformed, std.json.Bad, ConfigError, RecordError } {
+    let path = flow_path(name)?
+    if !std.sys.Fs.exists(path)? {
+        fail refuse("no workflow $name")
+    }
+    let draft = std.path.join(workflows_dir()?, ".$name.edit.json")
+    if !std.sys.Fs.exists(draft)? {
+        write_private(draft, std.sys.Fs.read_text(path)?)?
+    }
+    let editor = std.sys.Env.var("VISUAL") ?? std.sys.Env.var("EDITOR") ?? "vi"
+    let code = run_inherited("/bin/sh", ["-c", "$editor \"$$@\"", "hmm-edit", draft.clone()], ".")?
+    if code != 0 {
+        fail refuse("the editor failed; your text is in $draft")
+    }
+    let flow = parse_flow(std.sys.Fs.read_text(draft)?)?
+    check_workflow(flow)?
+    let filter = current_filter()?
+    for i in 0..flow.steps.len() {
+        check_secret(flow.steps[i], "/", filter)?
+    }
+    write_private(path, flow_text(flow)?)?
+    std.sys.Fs.remove(draft)?
+    0
+}
+
+priv fn schedule_base(platform: str) -> str needs { std.sys.Env } fails { WorkflowError } {
+    if platform == "osx" {
+        std.path.join(home()?, "Library/LaunchAgents")
+    } else {
+        std.path.join(config_home()?, "systemd/user")
+    }
+}
+
+priv fn run_commands(commands: Vec<Vec<str>>) needs { std.sys.Process } fails { WorkflowError, std.sys.IoError } {
+    for i in 0..commands.len() {
+        let command = std.sys.command(commands[i][0].clone())
+        command.args = commands[i].slice(1, commands[i].len())
+        let done = std.sys.Process.run_status(command)?
+        if exit_of(done.status) != 0 {
+            fail refuse("${commands[i][0]} failed: ${escape_controls(done.stderr)}")
+        }
+    }
+}
+
+priv fn schedule_flow(name: str, args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { WorkflowError, std.sys.IoError, std.Malformed, ConfigError, RecordError } {
+    let pairs: Vec<str> = []
+    let dir: Option<str> = .None
+    let at: Option<When> = .None
+    let flag = ""
+    let day = ""
+    for arg in args {
+        if flag == "--dir" {
+            dir = .Some(arg.clone())
+            flag = ""
+        } else if flag == "--weekly" && day.is_empty() {
+            day = arg.clone()
+        } else if !flag.is_empty() {
+            at = .Some(if flag == "--weekly" { parse_when(flag, day, arg)? } else { parse_when(flag, arg, "")? })
+            flag = ""
+        } else if arg == "--dir" || arg == "--daily" || arg == "--weekly" || arg == "--every" {
+            flag = arg.clone()
+        } else if arg.starts_with("--") {
+            fail refuse("unknown option $arg")
+        } else {
+            pairs.push(arg.clone())
+        }
+    }
+    let .Some(time) = move at else { fail refuse("give --daily HH:MM, --weekly DAY HH:MM or --every 30m") }
+    let flow = load_flow(name)?
+    check_workflow(flow)?
+    let values = parse_values(flow, pairs)?
+    let missing = needed(flow, values)
+    if !missing.is_empty() {
+        fail refuse("a scheduled run needs every parameter: missing ${std.text.join(missing, ", ")}")
+    }
+    let directory = chosen_dir(dir)?
+    // The values are stored in the schedule file, so the filter applies to them.
+    let filter = current_filter()?
+    let commands = fill_steps(flow, values)?
+    for i in 0..commands.len() {
+        check_secret(commands[i], directory, filter)?
+    }
+    for pair in pairs {
+        check_secret(pair, directory, filter)?
+    }
+    let argv: Vec<str> = [std.sys.Process.self_path()?, "workflow", "run", name.clone(), "--scheduled", "--dir", directory.clone()]
+    for pair in pairs {
+        argv.push(pair.clone())
+    }
+    // The scheduler starts with an almost empty environment.
+    let env: Vec<str> = ["SHELL=${shell_program(flow.shell)}"]
+    for variable in ["HOME", "PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "HMM_CONFIG", "HMM_DB"] {
+        if std.sys.Env.var(variable) is .Some(value) {
+            env.push("$variable=$value")
+        }
+    }
+    let platform = current_platform()
+    let plan = schedule_plan(platform, schedule_base(platform)?, name, time, argv, env)?
+    for i in 0..plan.paths.len() {
+        out_line("--- ${escape_controls(plan.paths[i])}")?
+        out_line(plan.texts[i])?
+    }
+    if !terminal {
+        fail refuse("a schedule is installed only from a terminal, after your answer")
+    }
+    if !confirm_flow("Install this schedule?")? {
+        return 1
+    }
+    let replaced = std.sys.Fs.exists(plan.paths[0])?
+    std.sys.Fs.make_dir_all(schedule_base(platform)?)?
+    // launchd keeps the old job until it is unloaded.
+    if replaced {
+        run_commands(plan.unload) catch {
+            WorkflowError { message } => std.sys.Stdio.eprintln("hmm: ${escape_controls(message)}"),
+            _ => ?,
+        }
+    }
+    for i in 0..plan.paths.len() {
+        write_private(plan.paths[i], plan.texts[i])?
+    }
+    run_commands(plan.load)?
+    out_line("scheduled $name")?
+    0
+}
+
+/// False when there was no schedule.
+priv fn unschedule_flow(name: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WorkflowError, std.sys.IoError } {
+    let _ = flow_path(name)?
+    let platform = current_platform()
+    let plan = schedule_plan(platform, schedule_base(platform)?, name, .Every { minutes: 1 }, [], [])?
+    if !std.sys.Fs.exists(plan.paths[0])? {
+        return false
+    }
+    run_commands(plan.unload)?
+    for i in 0..plan.paths.len() {
+        if std.sys.Fs.exists(plan.paths[i])? {
+            std.sys.Fs.remove(plan.paths[i])?
+        }
+    }
+    true
+}
+
+priv fn dispatch_flow(args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { WorkflowError, std.sys.IoError, std.Malformed, std.json.Bad, ConfigError, RecordError, bsqlite.Error, StoreError } {
+    let verb = args.get_cloned(0) ?? ""
+    if verb == "list" && args.len() == 1 {
+        list_flows()?
+        return 0
+    }
+    let .Some(name) = args.get_cloned(1) else { fail refuse("$USAGE") }
+    let rest = args.slice(2, args.len())
+    match verb {
+        "save" => save_flow(name, rest)?,
+        "run" => return run_flow(name, rest, terminal)?,
+        "schedule" => return schedule_flow(name, rest, terminal)?,
+        _ => {
+            if !rest.is_empty() {
+                fail refuse("$USAGE")
+            }
+            match verb {
+                "show" => show_flow(name)?,
+                "edit" => return edit_flow(name)?,
+                "delete" => {
+                    let path = flow_path(name)?
+                    if !std.sys.Fs.exists(path)? {
+                        fail refuse("no workflow $name")
+                    }
+                    // A schedule must not outlive its workflow.
+                    let _ = unschedule_flow(name)?
+                    std.sys.Fs.remove(path)?
+                },
+                "unschedule" => {
+                    if !unschedule_flow(name)? {
+                        fail refuse("$name is not scheduled")
+                    }
+                },
+                "log" => {
+                    let _ = flow_path(name)?
+                    let log = std.path.join(log_dir()?, "$name.log")
+                    if std.sys.Fs.exists(log)? {
+                        for line in std.sys.Fs.read_text(log)?.lines() {
+                            out_line(escape_controls(line))?
+                        }
+                    }
+                },
+                _ => fail refuse("$USAGE"),
+            }
+        },
+    }
+    0
+}
+
+/// `hmm workflow ARGS...`. `terminal` says whether stdin is one.
+pub fn workflow_command(args: Vec<str>, terminal: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, ConfigError, RecordError, bsqlite.Error, StoreError } {
+    dispatch_flow(args, terminal) catch {
+        WorkflowError { message } => {
+            std.sys.Stdio.eprintln("hmm: ${escape_controls(message)}")
+            1
+        },
+        _ => ?,
+    }
+}

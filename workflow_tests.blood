@@ -1,0 +1,97 @@
+namespace hmm
+
+test "slots read names and defaults and leave other braces alone" {
+    let found = slots("docker ps --format {{.Names}} {{who}} {{tag=a b}} {{ x }} {{end")
+    assert found.len() == 2
+    assert found[0].name == "who"
+    assert found[1].name == "tag"
+    assert (found[1].fallback ?? "") == "a b"
+}
+
+test "a parameter is refused where quoting is not safe" {
+    for before in [
+        "echo '", "echo \"", "echo $", "echo `", "cat <<E\n", "echo $((", "[ -n ", "eval echo ",
+        "let n=", "sh -c ", "ssh h bash -c ", "echo a # ", "# '\n", "echo \\",
+    ] {
+        assert !safe_place(before, "bash")
+    }
+    for before in ["echo ", "git checkout ", "echo $(basename ", r"echo ${#x} ", "a; b ", "x="] {
+        assert safe_place(before, "zsh")
+    }
+}
+
+test "a value stays one argument, leading dashes included" {
+    assert quote_value("main", "zsh") == "main"
+    assert quote_value("-n", "zsh") == "'-'n"
+    assert quote_value("--", "bash") == "'--'"
+    assert quote_value("", "fish") == "''"
+    assert quote_value("$(touch x)", "bash") == "'$(touch x)'"
+}
+
+test "steps are filled once, and a missing value fails" {
+    let flow = Workflow { shell: "bash", steps: ["echo {{a}} {{b=two words}}"] }
+    let values: Map<str, str> = Map.new()
+    values.insert("a", "{{b}}")
+    assert fill_steps(flow, values)?[0] == "echo '{{b}}' 'two words'"
+    let failed = false
+    let _ = fill_steps(flow, Map.new()) catch {
+        WorkflowError { .. } => {
+            failed = true
+            let none: Vec<str> = []
+            none
+        },
+    }
+    assert failed
+}
+
+test "names and times" {
+    assert workflow_name("deploy-2_a")
+    assert !workflow_name("../x") && !workflow_name("-x") && !workflow_name("A") && !workflow_name("")
+    assert parse_when("--every", "2h", "")? is .Every
+    assert parse_when("--weekly", "mon", "09:05")? is .Weekly
+    let refused = false
+    let _ = parse_when("--daily", "25:00", "") catch {
+        WorkflowError { .. } => {
+            refused = true
+            When.Every { minutes: 1 }
+        },
+    }
+    assert refused
+}
+
+test "a launchd agent escapes its text and a systemd unit its expansions" {
+    let mac = schedule_plan("osx", "/h/Library/LaunchAgents", "a", .Weekly { day: 1, hour: 9, minute: 5 }, ["/b/hmm", "v=<&>"], ["HOME=/h"])?
+    assert mac.paths == ["/h/Library/LaunchAgents/hmm.workflow.a.plist"]
+    assert mac.texts[0].contains("<string>v=&lt;&amp;&gt;</string>")
+    assert mac.texts[0].contains("<key>Weekday</key><integer>1</integer>")
+    assert mac.load[0] == ["launchctl", "load", "-w", "/h/Library/LaunchAgents/hmm.workflow.a.plist"]
+    let linux = schedule_plan("linux", "/h/.config/systemd/user", "a", .Daily { hour: 7, minute: 0 }, ["/b/hmm", r#"v=$HOME 100% "q""#], [])?
+    assert linux.paths.len() == 2
+    assert linux.texts[0].contains(r#"ExecStart="/b/hmm" "v=$$HOME 100%% \"q\"""#)
+    assert linux.texts[1].contains("OnCalendar=*-*-* 07:00:00")
+    let every = schedule_plan("linux", "/u", "a", .Every { minutes: 30 }, [], [])?
+    assert every.texts[1].contains("OnUnitActiveSec=30min")
+    let refused = false
+    let _ = schedule_plan("osx", "/h", "a", .Every { minutes: 1 }, ["a\nb"], []) catch {
+        WorkflowError { .. } => {
+            refused = true
+            SchedulePlan { paths: [], texts: [], load: [], unload: [] }
+        },
+    }
+    assert refused
+}
+
+test "a logged tail is masked and drops a cut line" {
+    let filter = CaptureFilter.new([], [], true)?
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+    assert mask_lines("half\ntoken $token\n", filter, true) == "  token ***\n"
+}
+
+test "a secret step is refused" {
+    let filter = CaptureFilter.new([], [], true)?
+    let failed = false
+    check_secret("export T=ghp_0123456789abcdefghijklmnopqrstuvwxyz", "/", filter) catch {
+        WorkflowError { .. } => { failed = true },
+    }
+    assert failed
+}
