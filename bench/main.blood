@@ -1,0 +1,609 @@
+// Times smcli and hmm from outside, as smcli's `scripts/bench-baseline.py` does. The history is synthetic:
+// every process gets a temporary HOME, database and configuration, so nothing reads the real ones.
+namespace bench
+
+/// The fixture ends at this time (2026-10-18), so its distribution is the same in every run.
+priv const FIXTURE_END: i64 = 1792281600
+priv const LIMIT_NS: u64 = 60000000000
+priv const READY: str = "__BENCH_READY__ "
+
+priv struct Failed {
+    message: str
+}
+
+/// A program under test with its fixture.
+priv struct Target {
+    name: str
+    binary: str
+    env: Vec<(str, str)>
+    home: str
+    directory: str
+    database: str
+}
+
+priv fn Target.is_smcli(t: Target) -> bool { t.name == "smcli" }
+
+@derive(Copy)
+priv struct Sample {
+    ms: f64
+    rss: u64
+}
+
+priv fn ms_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1000000.0 }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn pairs_to_entries(env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in env { out.push("${pair.0}=${pair.1}") }
+    out
+}
+
+/// Runs one process and measures it from start to exit. Its error output closes when it exits,
+/// which gives the wait a time limit; `wait4` then gives its peak memory.
+priv fn measure(t: Target, args: Vec<str>, input: str) -> Sample needs { std.sys.Process } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let cmd = std.sys.command(t.binary)
+    cmd.args = args.clone()
+    cmd.cwd = t.directory.clone()
+    cmd.env = .Some(pairs_to_entries(t.env))
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let start = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd, options)?
+    let errors = std.bytes.Bytes.new()
+    let done = try drain(mut child, input, mut errors, start)
+    if done is .Err(e) {
+        child.abort()
+        fail Failed { message: "${t.name} ${std.text.join(args, " ")}: ${e.message}" }
+    }
+    // Only the pipes close here: the process is left for `wait4`, which also gives its memory.
+    let pid = match child.detach() {
+        .Ok(pid) => pid.to_i32(),
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+            fail Failed { message: "${t.name}: cannot wait for the process" }
+        },
+    }
+    let (exit, usage) = std.perf.wait4_rusage(pid)?
+    let ms = ms_since(start)
+    if exit != (std.sys.Exit.Code { code: 0 }) {
+        fail Failed { message: "${t.name} ${std.text.join(args, " ")} failed: ${std.text.from_utf8_lossy(errors.view_of())}" }
+    }
+    Sample { ms, rss: usage.peak_rss_bytes ?? 0 }
+}
+
+priv fn drain(mut child: std.sys.IoChild, input: str, mut errors: std.bytes.Bytes, start: u64) needs { std.sys.Process } fails { Failed } {
+    // A program may exit without reading its input.
+    if !input.is_empty() { child.write_all(input) catch { std.sys.IoError { kind: .BrokenPipe, .. } => {}, std.sys.IoError { kind, .. } => fail Failed { message: "cannot write its input: $kind" } } }
+    child.close_stdin()
+    while true {
+        let used = std.perf.now_ns() - start
+        if used >= LIMIT_NS { fail Failed { message: "no exit in 60 s" } }
+        let n = child.read_stderr_within(mut errors, LIMIT_NS - used) catch { std.sys.IoError { .. } => fail Failed { message: "no exit in 60 s" } }
+        if n == 0 { break }
+    }
+}
+
+priv fn timing(name: str, first: Sample, warm: Vec<Sample>) -> Timing {
+    let ms: Vec<f64> = []
+    let rss: Vec<f64> = []
+    for s in warm {
+        ms.push(s.ms)
+        rss.push(s.rss.to_f64())
+    }
+    Timing { name: name.clone(), first_ms: first.ms, first_peak_rss_bytes: first.rss, warm_ms: summary(ms), warm_peak_rss_bytes: summary(rss) }
+}
+
+/// The first run is separate; a "warm" run still starts a new process.
+priv fn repeated(t: Target, name: str, args: Vec<str>, input: str, samples: u64) -> Timing needs { std.sys.Process, std.sys.Stdio } fails { Failed, std.sys.IoError, std.os.Errno } {
+    say("  ${t.name} $name")
+    let first = measure(t, args, input)?
+    let warm: Vec<Sample> = []
+    for _ in 0..samples { warm.push(measure(t, args, input)?) }
+    timing(name, first, warm)
+}
+
+// ---- terminal ----
+
+/// Reads what the terminal has; 0 after 100 ms of silence or at the end.
+priv fn read_part(mut p: pty.Pty, mut into: std.bytes.Bytes) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    p.read_within(mut into, std.time.millis(100)) catch { std.sys.IoError { kind: .TimedOut, .. } => 0, _ => ? }
+}
+
+/// Reads until `marker` shows, and answers cursor queries as a terminal does.
+priv fn until(mut p: pty.Pty, marker: str) needs { pty.PtySys, std.os.Libc } fails { Failed, std.sys.IoError } {
+    let seen = std.bytes.Bytes.new()
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < LIMIT_NS {
+        let part = std.bytes.Bytes.new()
+        let n = read_part(mut p, mut part)?
+        if n == 0 {
+            if p.is_eof() { break }
+            continue
+        }
+        let text = std.text.from_utf8_lossy(part.view_of())
+        for _ in 1..text.split("\x1b[6n").len() { p.write_all("\x1b[1;1R")? }
+        seen.push_bytes(part.view_of())
+        if std.text.from_utf8_lossy(seen.view_of()).contains(marker) { return }
+    }
+    fail Failed { message: "the terminal did not show '$marker': ${std.text.from_utf8_lossy(seen.view_of())}" }
+}
+
+priv fn send(mut p: pty.Pty, line: str, marker: str) -> f64 needs { pty.PtySys, std.os.Libc } fails { Failed, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    p.write_all("$line\n")?
+    until(mut p, marker)?
+    ms_since(start)
+}
+
+/// Waits for the exit with the output drained, and returns the peak memory.
+priv fn finish(mut p: pty.Pty, expected: u8) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Process } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let start = std.perf.now_ns()
+    while !p.is_eof() {
+        if std.perf.now_ns() - start > LIMIT_NS { fail Failed { message: "the terminal program did not exit" } }
+        let rest = std.bytes.Bytes.new()
+        let _ = read_part(mut p, mut rest)?
+    }
+    let (exit, usage) = std.perf.wait4_rusage(p.process_id().raw().to_i32())?
+    if exit != (std.sys.Exit.Code { code: expected }) { fail Failed { message: "the terminal program did not exit with $expected" } }
+    usage.peak_rss_bytes ?? 0
+}
+
+priv fn open_terminal(program: str, args: Vec<str>, env: Vec<(str, str)>, directory: str) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    pty.Pty.spawn(program, args, pty.SpawnOptions { cwd: directory.clone(), env: .Clear(env.clone()) })?
+}
+
+/// From the start of the program to its first drawn footer.
+priv fn picker(t: Target) -> Sample needs { pty.PtySys, std.os.Libc, std.sys.Process } fails { Failed, std.sys.IoError, std.os.Errno } {
+    let start = std.perf.now_ns()
+    let p = open_terminal(t.binary, ["pick"], t.env, t.directory)?
+    defer { let _ = pty.Pty.kill_and_close(move p) }
+    // The label in the footer; hmm prints it in capitals.
+    until(mut p, if t.is_smcli() { "cancel" } else { "CANCEL" })?
+    let ms = ms_since(start)
+    // Ctrl-C cancels at once; Escape waits for an arrow sequence.
+    p.write_all("\x03")?
+    Sample { ms, rss: finish(mut p, 1)? }
+}
+
+priv fn stored(database: str, command: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(database)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("select count(*) from commands where command = ?", [bsqlite.OwnedVal.text(command)])?
+    cell_count(rows, 0)
+}
+
+priv fn cell_count(rows: bsqlite.RowSet, column: u64) -> u64 {
+    let .Some(v) = rows.cell(0, column) else { return 0 }
+    (v.as_i64() ?? 0).to_u64()
+}
+
+/// The time from a command in a real shell to the next prompt, without the program, and with its hooks.
+priv fn hook(t: Target, shell: str, mode: str, samples: u64) -> Hook needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed, std.sys.IoError, std.sys.Nonzero, std.os.Errno, bsqlite.Error } {
+    let name = file_name(shell)
+    say("  ${t.name} hooks $name $mode")
+    let prefix = if t.is_smcli() { "SMCLI" } else { "HMM" }
+    let env = t.env.clone()
+    env.push(("${prefix}_NO_KEYS", "1"))
+    if mode == "sync" { env.push(("${prefix}_SYNC", "1")) }
+    let options: Vec<str> = if name == "bash" { ["--noprofile", "--norc", "-i"] } else { ["-d", "-f", "-i"] }
+    let version = output(shell, ["--version"], t.env, t.directory)?
+    let command = ": benchmark-$name-$mode"
+    let p = open_terminal(shell, options, env, t.directory)?
+    defer { let _ = pty.Pty.kill_and_close(move p) }
+    // The shell joins the two parts of the prompt, so the echo of this line does not match it.
+    let history = if name == "bash" { "set -o history" } else { "setopt" }
+    let _ = send(mut p, "PS1='__BENCH_'\"READY__ \"; PS2=''; unset PROMPT_COMMAND; HISTSIZE=100000; $history", READY)?
+    if mode != "off" {
+        let _ = send(mut p, "eval \"$$('${t.binary}' shell-init $name)\"", READY)?
+    }
+    for _ in 0..3 { let _ = send(mut p, command, READY)? }
+    let times: Vec<f64> = []
+    for _ in 0..samples { times.push(send(mut p, command, READY)?) }
+    if mode != "off" {
+        // An async prompt does not prove that the row is stored. Wait here, outside the timed part.
+        let start = std.perf.now_ns()
+        while true {
+            // A hook that still writes holds the database.
+            let count = stored(t.database, command) catch { bsqlite.Error.Busy => 0, _ => ? }
+            if count == samples + 3 { break }
+            if std.perf.now_ns() - start > LIMIT_NS {
+                fail Failed { message: "${t.name} $name $mode: $count of ${samples + 3} commands stored" }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    p.write_all("exit\n")?
+    let rss = finish(mut p, 0)?
+    Hook { shell: name, version: version.lines()[0].clone(), mode: mode.clone(), roundtrip_ms: summary(times), median_overhead_ms: 0.0, shell_peak_rss_bytes: rss }
+}
+
+// ---- fixture ----
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn output(program: str, args: Vec<str>, env: Vec<(str, str)>, directory: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = directory.clone()
+    cmd.env = .Some(pairs_to_entries(env))
+    cmd.timeout_ns = 2 * LIMIT_NS
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// This process's environment without anything that names the real history, configuration or model.
+priv fn clean_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let dropped = false
+        for prefix in ["SMCLI_", "HMM_", "XDG_", "OLLAMA_", "BASH_FUNC_"] {
+            if key.starts_with(prefix) { dropped = true }
+        }
+        for name in ["HOME", "PWD", "TERM", "HISTFILE", "BASH_ENV", "ENV", "ZDOTDIR"] {
+            if key == name { dropped = true }
+        }
+        if !dropped { out.push((pair.0.clone(), pair.1.clone())) }
+    }
+    out
+}
+
+/// `directory` is where the commands run. `home` is new and empty.
+priv fn new_target(name: str, binary: str, home: str, directory: str, service: bool) -> Target needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let config = "$home/config.json"
+    std.sys.write_text(config, "{}\n")?
+    let database = "$home/state/history.db"
+    std.sys.Fs.make_dir_all("$home/state")?
+    let env = clean_env()
+    env.push(("HOME", home.clone()))
+    env.push(("PWD", directory.clone()))
+    env.push(("TERM", "xterm-256color"))
+    env.push(("HISTFILE", ""))
+    env.push(("XDG_DATA_HOME", "$home/data"))
+    env.push(("XDG_CONFIG_HOME", "$home/config"))
+    env.push(("XDG_CACHE_HOME", "$home/cache"))
+    env.push(("XDG_STATE_HOME", "$home/xdg-state"))
+    if name == "smcli" {
+        // The service refuses a socket folder that other users can read.
+        std.sys.Fs.create_dir_mode("$home/run", 448)?
+        env.push(("SMCLI_DB", database.clone()))
+        env.push(("SMCLI_CONFIG", config))
+        env.push(("SMCLI_SERVICE", if service { "1" } else { "0" }))
+        env.push(("SMCLI_RUNTIME_DIR", "$home/run"))
+    } else {
+        env.push(("HMM_DB", database.clone()))
+        env.push(("HMM_CONFIG", config))
+    }
+    Target { name: name.clone(), binary: binary.clone(), env, home: home.clone(), directory: directory.clone(), database }
+}
+
+@derive(std.Json)
+priv struct Row {
+    timestamp: str
+    user: str
+    shell: str
+    directory: str
+    command: str
+    exitCode: u64
+}
+
+priv fn fixture_command(n: u64) -> str {
+    match n % 10 {
+        0 => "git status --short # $n",
+        1 => "git log --oneline -n $n",
+        2 => "npm run test -- src/test$n.ts",
+        3 => "cargo test package$n",
+        4 => "swift test --filter Test$n",
+        5 => "rg needle src/file$n.swift",
+        6 => "python3 scripts/task$n.py",
+        7 => "ls 'directory $n'",
+        8 => "printf '東京 $n\\n'",
+        _ => "git diff -- src/file$n.swift",
+    }
+}
+
+priv fn distinct_of(rows: u64) -> u64 { std.num.min(rows, std.num.min(std.num.max(100, rows / 5), 5000)) }
+
+/// Fills the database through the program's own import, and checks the result.
+priv fn seed(t: Target, rows: u64) needs { std.sys.Process, std.sys.Fs } fails { Failed, std.sys.IoError, std.sys.Nonzero, bsqlite.Error } {
+    let distinct = distinct_of(rows)
+    let user = output("id", ["-un"], t.env, t.home)?.trim()
+    let lines = ""
+    for i in 0..rows {
+        let row = Row {
+            timestamp: std.time.format_rfc3339(std.time.Timestamp { ns: (FIXTURE_END - (rows - i).to_i64() * 60) * 1000000000 }),
+            user: user.clone(),
+            shell: "zsh",
+            directory: "${t.home}/projects/p${i % 20}",
+            command: fixture_command(i % distinct),
+            exitCode: if i % 7 == 0 { 1 } else { 0 },
+        }
+        lines.push(std.json.encode(row))
+        lines.push("\n")
+    }
+    let path = "${t.home}/fixture.jsonl"
+    std.sys.write_text(path, lines)?
+    let args: Vec<str> = if t.is_smcli() { ["import", path] } else { ["import", "jsonl", path] }
+    let _ = output(t.binary, args, t.env, t.directory)?
+    let db = bsqlite.Database.open(t.database)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query("select count(*), count(distinct command) from commands")?
+    if cell_count(found, 0) != rows || cell_count(found, 1) != distinct {
+        fail Failed { message: "${t.name}: the fixture has ${cell_count(found, 0)} rows and ${cell_count(found, 1)} commands, not $rows and $distinct" }
+    }
+    let native = ""
+    for i in 0..native_rows(rows) { native.push("echo native-${i % distinct}\n") }
+    std.sys.write_text("${t.home}/.bash_history", native)?
+}
+
+priv fn native_rows(rows: u64) -> u64 { std.num.max(1, rows / 10) }
+
+/// The service's process id, or 0 when it does not run.
+priv fn service_pid(status: str) -> u64 {
+    let parts = status.split("pid ")
+    if parts.len() < 2 { return 0 }
+    std.num.parse_u64(parts[1].split(")")[0]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn resident_mib(pid: u64, t: Target) -> f64 needs { std.sys.Process } fails { Failed, std.sys.IoError, std.sys.Nonzero } {
+    let text = output("ps", ["-o", "rss=", "-p", "$pid"], t.env, t.home)?
+    let kib = std.num.parse_u64(text.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => fail Failed { message: "ps gave no size for the service" } }
+    kib.to_f64() / 1024.0
+}
+
+priv fn stop_service(t: Target) needs { std.sys.Process } {
+    let _: Option<str> = try output(t.binary, ["service", "stop"], t.env, t.home)
+}
+
+priv fn measure_fixture(t: Target, rows: u64, a: Args, shells: Vec<str>) -> Fixture needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failed, std.sys.IoError, std.sys.Nonzero, std.os.Errno, bsqlite.Error } {
+    let served = a.service && t.is_smcli()
+    // Started first, so that no measured process has to start it.
+    if served { let _ = output(t.binary, ["service", "start"], t.env, t.directory)? }
+    defer { if served { stop_service(t) } }
+    seed(t, rows)?
+    let timings: Vec<Timing> = []
+    if t.is_smcli() {
+        timings.push(repeated(t, "record", ["record", "zsh", "benchmark-record", t.directory.clone(), "0", "", "", "", ": benchmark-record"], "", a.samples)?)
+    } else {
+        // hmm reads the alias expansion (none) and the command from its input.
+        timings.push(repeated(t, "record", ["record", "zsh", "benchmark-record", t.directory.clone(), "0", "0", "$FIXTURE_END", "$FIXTURE_END"], "\n: benchmark-record\n", a.samples)?)
+    }
+    timings.push(repeated(t, "suggest", ["suggest", "--json"], "", a.samples)?)
+    timings.push(repeated(t, "suggest_prefix", ["suggest", "git", "--json"], "", a.samples)?)
+    timings.push(repeated(t, "search_literal", ["search", "git status", "--json"], "", a.samples)?)
+    timings.push(repeated(t, "search_semantic", ["search", "show changes in working tree", "--json"], "", a.samples)?)
+    say("  ${t.name} picker")
+    let first = picker(t)?
+    let warm: Vec<Sample> = []
+    for _ in 0..a.samples { warm.push(picker(t)?) }
+    timings.push(timing("picker", first, warm))
+    let hooks: Vec<Hook> = []
+    for shell in shells {
+        let off = hook(t, shell, "off", a.samples)?
+        let base = off.roundtrip_ms.median
+        hooks.push(off)
+        for mode in ["async", "sync"] {
+            let h = hook(t, shell, mode, a.samples)?
+            h.median_overhead_ms = h.roundtrip_ms.median - base
+            hooks.push(h)
+        }
+    }
+    let service_rss: Option<f64> = .None
+    if served {
+        let pid = service_pid(output(t.binary, ["service", "status"], t.env, t.directory)?)
+        if pid > 0 { service_rss = .Some(resident_mib(pid, t)?) }
+    }
+    Fixture {
+        rows,
+        distinct_captured: distinct_of(rows),
+        native_rows: native_rows(rows),
+        timings,
+        hooks,
+        service_rss_mib: service_rss,
+        database_bytes: std.sys.Fs.stat(t.database)?.len,
+    }
+}
+
+// ---- repository, through smcli's service ----
+
+@derive(std.Json)
+priv struct Request {
+    v: u64
+    op: str
+    directory: str
+    query: str
+}
+
+priv struct Answer {
+    ms: f64
+    body: std.json.Value
+}
+
+/// One request on the service's socket, protocol version 4.
+priv fn ask(socket: str, directory: str, op: str, query: str) -> Answer needs { std.os.Libc } fails { std.os.Errno, std.json.Bad } {
+    let line = "${std.json.encode(Request { v: 4, op: op.clone(), directory: directory.clone(), query: query.clone() })}\n"
+    let start = std.perf.now_ns()
+    let fd = std.os.unix_connect(socket)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, line)?
+    let reply = std.bytes.Bytes.new()
+    let buffer = Vec.filled<u8>(65536, 0)
+    // shortcut: no time limit, so a service that hangs hangs the benchmark; add a poll if that happens.
+    while true {
+        let n = std.os.read(fd, mut buffer[0..65536])?
+        reply.push_bytes(buffer[0..n])
+        if n == 0 || buffer[n - 1] == '\n' { break }
+    }
+    let ms = ms_since(start)
+    Answer { ms, body: std.json.Value.parse_bytes(reply.view_of())? }
+}
+
+priv fn asked(socket: str, directory: str, op: str, query: str, samples: u64) -> Summary needs { std.os.Libc } fails { std.os.Errno, std.json.Bad } {
+    let times: Vec<f64> = []
+    for _ in 0..samples { times.push(ask(socket, directory, op, query)?.ms) }
+    summary(times)
+}
+
+/// A Git repository of `files` tracked files, 100 in each folder, and 5 untracked files.
+priv fn make_repository(t: Target, repo: str, files: u64) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all("$repo/pkg0/dir0")?
+    for d in 0..files / 100 {
+        let folder = "$repo/pkg${d / 50}/dir$d"
+        std.sys.Fs.make_dir_all(folder)?
+        for f in 0..100 { std.sys.write_text("$folder/file$f.txt", "line $d $f\n")? }
+    }
+    std.sys.write_text("$repo/pkg0/dir0/unique_zebra_marker.swift", "let marker = 1 // quokka_token_9137\n")?
+    let _ = output("git", ["init", "-q", "-b", "main"], t.env, repo)?
+    let _ = output("git", ["-c", "gc.auto=0", "add", "."], t.env, repo)?
+    let _ = output("git", ["-c", "user.name=t", "-c", "user.email=t@e.x", "-c", "gc.auto=0", "commit", "-q", "-m", "fixture"], t.env, repo)?
+    for n in 0..5 { std.sys.write_text("$repo/untracked$n.txt", "u")? }
+}
+
+priv fn measure_repository(t: Target, files: u64, samples: u64) -> Repository needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed, std.sys.IoError, std.sys.Nonzero, std.os.Errno, std.json.Bad } {
+    let repo = "${t.home}/repo"
+    make_repository(t, repo, files)?
+    let _ = output(t.binary, ["service", "start"], t.env, t.home)?
+    defer stop_service(t)
+    let status = output(t.binary, ["service", "status"], t.env, t.home)?
+    let pid = service_pid(status)
+    let after = status.split(" at ")
+    if pid == 0 || after.len() < 2 { fail Failed { message: "unexpected service status: $status" } }
+    let socket = after[1].split(" for ")[0].clone()
+    let directory = "$repo/pkg0/dir0"
+    let rss_start = resident_mib(pid, t)?
+    let context_first = ask(socket, directory, "context", "")?.ms
+    let begin = std.perf.now_ns()
+    while true {
+        let reply = ask(socket, directory, "context", "")?
+        if reply.body.get_view("context") is .Some(context) {
+            if context.get_view("status").is_some() { break }
+        }
+        if std.perf.now_ns() - begin > 2 * LIMIT_NS { fail Failed { message: "the service gave no Git status in 120 s" } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let ready = ms_since(begin) + context_first
+    let context_warm = asked(socket, directory, "context", "", samples)?
+    let found = ask(socket, directory, "files", "unique_zebra_marker")?
+    if !found.body.encode().contains("unique_zebra_marker.swift") { fail Failed { message: "file search missed the marker: ${found.body.encode()}" } }
+    let files_warm = asked(socket, directory, "files", "unique_zebra_marker", samples)?
+    let grep_first = ask(socket, directory, "grep", "quokka_token_9137")?.ms
+    let grep_warm = asked(socket, directory, "grep", "quokka_token_9137", samples)?
+    Repository {
+        files,
+        rss_start_mib: rss_start,
+        context_first_ms: context_first,
+        context_status_ready_ms: ready,
+        context_warm_ms: context_warm,
+        files_first_ms: found.ms,
+        files_warm_ms: files_warm,
+        grep_first_ms: grep_first,
+        grep_warm_ms: grep_warm,
+        rss_after_mib: resident_mib(pid, t)?,
+    }
+}
+
+// ---- run ----
+
+/// A short path without links: a socket path has a limit near 100 bytes, and shells resolve $PWD.
+priv fn new_home() -> std.test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.new_in(if std.os.target() is .MacOs { "/private/tmp" } else { "/tmp" }, "hmm-bench")?
+}
+
+priv fn measure_program(name: str, given: str, a: Args, shells: Vec<str>) -> Program needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError, std.sys.Nonzero, std.os.Errno, bsqlite.Error, std.json.Bad } {
+    // The children run in other folders, so the path must be absolute.
+    let binary = std.sys.Fs.resolve(given)?
+    let image = std.sys.Fs.read(binary)?
+    let folder = std.path.parent(binary) catch { NotFound => "/" }
+    let commit: Option<str> = try output("git", ["rev-parse", "HEAD"], clean_env(), folder)
+    let fixtures: Vec<Fixture> = []
+    for rows in a.rows {
+        say("$name: $rows rows")
+        let home = new_home()?
+        defer std.test.TempDir.close_quiet(move home)
+        let t = new_target(name, binary, home.path(), "${home.path()}/projects/p0", a.service)?
+        fixtures.push(measure_fixture(t, rows, a, shells)?)
+    }
+    let repositories: Vec<Repository> = []
+    if name == "smcli" {
+        for files in a.repo_files {
+            say("$name: a repository of $files files")
+            let home = new_home()?
+            defer std.test.TempDir.close_quiet(move home)
+            let t = new_target(name, binary, home.path(), home.path(), true)?
+            repositories.push(measure_repository(t, files, a.samples)?)
+        }
+    }
+    Program {
+        name: name.clone(),
+        git_commit: if commit is .Some(c) { c.trim() } else { "unknown" },
+        binary_sha256: std.enc.hex_32(std.crypto.sha256(image)),
+        fixtures,
+        repositories,
+    }
+}
+
+/// Appends the report as one line and rewrites the summary against the previous run in the same mode.
+priv fn save(a: Args, report: Report) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Malformed, std.json.Bad } {
+    let history = if std.sys.Fs.exists(a.output)? { std.sys.Fs.read_text(a.output)? } else { "" }
+    let previous: Option<Report> = .None
+    for line in history.lines() {
+        if line.trim().is_empty() { continue }
+        let old = std.json.decode<Report>(line)?
+        if old.service == report.service { previous = .Some(old) }
+    }
+    let page = changes_page(previous, report)
+    history.push("${std.json.encode(report)}\n")
+    std.sys.Fs.write_atomic(a.output, history)?
+    std.sys.Fs.write_atomic(a.changes, page)?
+    std.sys.Stdio.write_out(page)?
+}
+
+priv fn run(a: Args) needs { pty.PtySys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { Failed, std.sys.IoError, std.sys.Nonzero, std.os.Errno, bsqlite.Error, std.json.Bad, Malformed } {
+    let shells: Vec<str> = []
+    for name in ["bash", "zsh"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { shells.push(path) }
+    }
+    let programs: Vec<Program> = []
+    if a.smcli is .Some(path) { programs.push(measure_program("smcli", path, a, shells)?) }
+    if a.hmm is .Some(path) { programs.push(measure_program("hmm", path, a, shells)?) }
+    let mac = std.os.target() is .MacOs
+    let env = clean_env()
+    let memory = if mac { output("sysctl", ["-n", "hw.memsize"], env, "")? } else { "" }
+    save(a, Report {
+        format: 1,
+        created_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        platform: output("uname", ["-srm"], env, "")?.trim(),
+        cpu: if mac { output("sysctl", ["-n", "machdep.cpu.brand_string"], env, "")?.trim() } else { "unknown" },
+        memory_bytes: if mac { std.num.parse_u64(memory.trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 },
+        samples: a.samples,
+        service: if a.service { "on" } else { "off" },
+        programs,
+    })?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, pty.PtySys } {
+            let args = parse_args(std.os.args()) catch { e => {
+                say("bench: ${e.message()}")
+                return 2
+            } }
+            let problem = try { run(args)?; "" } catch {
+                Failed { message } => message,
+                std.sys.Nonzero { output } => "a command failed: ${output.stderr}",
+                std.sys.IoError { kind, path } => "$path: $kind",
+                std.os.Errno { code } => "system error $code",
+                std.json.Bad { at, expected, .. } => "bad JSON at $at: expected $expected",
+                Malformed { at } => "bad text at $at",
+                e => "database: $e",
+            }
+            if problem.is_empty() { return 0 }
+            say("bench: $problem")
+            1
+        }
+    }
+}

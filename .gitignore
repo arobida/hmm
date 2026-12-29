@@ -8,3 +8,4 @@
 *.obj
 /hmm
 __pycache__/
+/bench/bench

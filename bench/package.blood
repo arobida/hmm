@@ -1,0 +1,7 @@
+Package {
+    name: "bench"
+    version: "0.1.0"
+    entry: "bench.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "pty", source: .Blood, allow_ffi: true }]
+}

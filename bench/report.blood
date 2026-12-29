@@ -1,0 +1,264 @@
+// The pure half of the benchmark: arguments, statistics, the report and the comparison with the previous run.
+namespace bench
+
+pub struct Args {
+    smcli: Option<str> = .None
+    hmm: Option<str> = .None
+    rows: Vec<u64> = []
+    samples: u64 = 20
+    service: bool = false
+    repo_files: Vec<u64> = []
+    output: str = "bench/baselines.jsonl"
+    changes: str = "bench/changes.md"
+}
+
+pub enum ArgError {
+    Unknown { value: str },
+    Missing { flag: str },
+    BadNumber { value: str },
+    NoProgram,
+    RepositoryNeedsService,
+}
+
+pub fn ArgError.message(e: ArgError) -> str {
+    match e {
+        .Unknown { value } => "unknown argument: $value",
+        .Missing { flag } => "$flag needs a value",
+        .BadNumber { value } => "not a positive number: $value",
+        .NoProgram => "give --smcli PATH, --hmm PATH or both",
+        .RepositoryNeedsService => "--repo-files needs --smcli PATH and --service on",
+    }
+}
+
+pub fn parse_args(argv: [str]) -> Args fails { ArgError } {
+    let a = Args {}
+    let repositories_given = false
+    let i: u64 = 0
+    while i < argv.len {
+        let flag = argv[i].clone()
+        i += 1
+        if flag == "--rows" || flag == "--repo-files" {
+            let numbers: Vec<u64> = []
+            while i < argv.len && !argv[i].starts_with("--") {
+                numbers.push(positive(argv[i])?)
+                i += 1
+            }
+            if flag == "--rows" {
+                if numbers.is_empty() { fail .Missing { flag: flag } }
+                a.rows = numbers
+            } else {
+                a.repo_files = numbers
+                repositories_given = true
+            }
+            continue
+        }
+        let known = flag == "--smcli" || flag == "--hmm" || flag == "--samples" || flag == "--service" || flag == "--output" || flag == "--changes"
+        if !known { fail .Unknown { value: flag } }
+        if i >= argv.len { fail .Missing { flag: flag } }
+        let value = argv[i].clone()
+        i += 1
+        if flag == "--smcli" {
+            a.smcli = .Some(value)
+        } else if flag == "--hmm" {
+            a.hmm = .Some(value)
+        } else if flag == "--samples" {
+            a.samples = positive(value)?
+        } else if flag == "--output" {
+            a.output = value
+        } else if flag == "--changes" {
+            a.changes = value
+        } else {
+            if value != "on" && value != "off" { fail .Unknown { value: value } }
+            a.service = value == "on"
+        }
+    }
+    if a.smcli.is_none() && a.hmm.is_none() { fail .NoProgram }
+    if a.rows.is_empty() { a.rows = [1000, 10000, 100000] }
+    if !a.repo_files.is_empty() && (!a.service || a.smcli.is_none()) { fail .RepositoryNeedsService }
+    if !repositories_given && a.service && a.smcli.is_some() && std.os.target() is .MacOs {
+        a.repo_files = [10000, 50000]
+    }
+    a
+}
+
+priv fn positive(text: str) -> u64 fails { ArgError } {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if n == 0 { fail .BadNumber { value: text.clone() } }
+    n
+}
+
+@derive(std.Json, Copy)
+pub struct Summary {
+    median: f64
+    p95: f64
+}
+
+/// The median and the nearest-rank 95th percentile. `samples` is not empty.
+pub fn summary(samples: [f64]) -> Summary requires samples.len > 0 {
+    let sorted: Vec<f64> = []
+    for s in samples { sorted.push(s) }
+    sorted.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    let median = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+    Summary { median, p95: sorted[(n * 95 + 99) / 100 - 1] }
+}
+
+/// One operation: its first run for a fixture, then the repeated runs.
+@derive(std.Json)
+pub struct Timing {
+    name: str
+    first_ms: f64
+    first_peak_rss_bytes: u64
+    warm_ms: Summary
+    warm_peak_rss_bytes: Summary
+}
+
+@derive(std.Json)
+pub struct Hook {
+    shell: str
+    version: str
+    mode: str
+    roundtrip_ms: Summary
+    median_overhead_ms: f64
+    shell_peak_rss_bytes: u64
+}
+
+@derive(std.Json)
+pub struct Fixture {
+    rows: u64
+    distinct_captured: u64
+    native_rows: u64
+    timings: Vec<Timing>
+    hooks: Vec<Hook>
+    service_rss_mib: Option<f64>
+    database_bytes: u64
+}
+
+@derive(std.Json)
+pub struct Repository {
+    files: u64
+    rss_start_mib: f64
+    context_first_ms: f64
+    context_status_ready_ms: f64
+    context_warm_ms: Summary
+    files_first_ms: f64
+    files_warm_ms: Summary
+    grep_first_ms: f64
+    grep_warm_ms: Summary
+    rss_after_mib: f64
+}
+
+@derive(std.Json)
+pub struct Program {
+    name: str
+    git_commit: str
+    binary_sha256: str
+    fixtures: Vec<Fixture>
+    repositories: Vec<Repository>
+}
+
+@derive(std.Json)
+pub struct Report {
+    format: u64
+    created_at: str
+    platform: str
+    cpu: str
+    memory_bytes: u64
+    samples: u64
+    service: str
+    programs: Vec<Program>
+}
+
+pub struct Metric {
+    name: str
+    ms: f64
+}
+
+/// The warm medians of one program, such as "1000 suggest" or "1000 hooks zsh async".
+pub fn medians(p: Program) -> Vec<Metric> {
+    let out: Vec<Metric> = []
+    for f in p.fixtures {
+        for t in f.timings { out.push(Metric { name: "${f.rows} ${t.name}", ms: t.warm_ms.median }) }
+        for h in f.hooks { out.push(Metric { name: "${f.rows} hooks ${h.shell} ${h.mode}", ms: h.roundtrip_ms.median }) }
+    }
+    for r in p.repositories {
+        out.push(Metric { name: "repo ${r.files} context", ms: r.context_warm_ms.median })
+        out.push(Metric { name: "repo ${r.files} files", ms: r.files_warm_ms.median })
+        out.push(Metric { name: "repo ${r.files} grep", ms: r.grep_warm_ms.median })
+    }
+    out
+}
+
+priv fn lookup(metrics: Vec<Metric>, name: str) -> Option<f64> {
+    for m in metrics {
+        if m.name == name { return .Some(m.ms) }
+    }
+    .None
+}
+
+priv fn program(r: Report, name: str) -> Option<Program> {
+    for p in r.programs {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Table rows for the medians that moved by at least 10% and 1 ms.
+pub fn compare(old: Report, new: Report) -> Vec<str> {
+    let lines: Vec<str> = []
+    for p in new.programs {
+        let .Some(before) = program(old, p.name) else { continue }
+        let past = medians(before)
+        for m in medians(p) {
+            let .Some(was) = lookup(past, m.name) else { continue }
+            let moved = m.ms - was
+            let size = if moved < 0.0 { 0.0 - moved } else { moved }
+            if size >= 1.0 && size >= 0.1 * was {
+                let sign = if moved < 0.0 { "-" } else { "+" }
+                let percent = if was > 0.0 { "$sign${(size / was * 100.0 + 0.5).to_u64()}%" } else { "new" }
+                lines.push("| ${p.name} ${m.name} | ${tenths(was)} | ${tenths(m.ms)} | $percent |")
+            }
+        }
+    }
+    lines
+}
+
+/// Table rows for the operations that both programs have.
+pub fn side_by_side(r: Report) -> Vec<str> {
+    let lines: Vec<str> = []
+    let .Some(smcli) = program(r, "smcli") else { return lines }
+    let .Some(hmm) = program(r, "hmm") else { return lines }
+    let theirs = medians(smcli)
+    for m in medians(hmm) {
+        let .Some(ms) = lookup(theirs, m.name) else { continue }
+        lines.push("| ${m.name} | ${tenths(ms)} | ${tenths(m.ms)} |")
+    }
+    lines
+}
+
+pub fn tenths(v: f64) -> str {
+    let n = (v * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+/// The Markdown summary of `new`. `old` is the previous run in the same service mode.
+pub fn changes_page(old: Option<Report>, new: Report) -> str {
+    let page = "# Benchmark results\n\nGenerated by `bench`; do not edit. Warm medians in ms, service mode `${new.service}`, ${new.created_at}.\n"
+    let both = side_by_side(new)
+    if !both.is_empty() {
+        page.push("\n## smcli and hmm\n\n| Metric | smcli | hmm |\n| --- | --- | --- |\n${std.text.join(both, "\n")}\n")
+    }
+    page.push("\n## Changes\n\n")
+    let .Some(before) = old else {
+        page.push("First run in this service mode; nothing to compare yet.\n")
+        return page
+    }
+    page.push("Since ${before.created_at}, medians that moved at least 10% and 1 ms.\n\n")
+    let moved = compare(before, new)
+    if moved.is_empty() {
+        page.push("No metric moved past the threshold.\n")
+    } else {
+        page.push("| Metric | Before | After | Change |\n| --- | --- | --- | --- |\n${std.text.join(moved, "\n")}\n")
+    }
+    page
+}

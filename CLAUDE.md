@@ -19,6 +19,7 @@ python3 tests/mcp.py --binary ./hmm           # agent server over stdio
 python3 tests/workflow.py --binary ./hmm      # workflows, hostile values and schedule files
 python3 tests/screen.py                       # every way to leave the inline screen
 python3 tests/quoting.py                      # quoted paths in real shells
+(cd bench && blood check && blood test)       # the benchmark, its own package; see README.md
 ```
 
 Run `hmm` by hand only with a temporary `HOME`, `HMM_DB` and `HMM_CONFIG`, so that it does not touch real history.

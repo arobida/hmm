@@ -122,3 +122,21 @@ python3 tests/install.py
 ```
 
 Licenses of the shipped parts are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Benchmark
+
+`bench/` times `smcli` and `hmm` from outside, with a synthetic history in temporary folders. It ports
+smcli's `scripts/bench-baseline.py`. Build both release binaries first, and leave the computer idle.
+
+```sh
+blood build -o hmm --release
+(cd bench && blood build -o bench --release)
+bench/bench --smcli ~/Dev/Apps/smcli/target/release/smcli --hmm ./hmm
+```
+
+- `--rows 1000 10000` and `--samples 20` set the size. The default sizes are 1000, 10000 and 100000 rows.
+- `--service on` measures smcli through its service, and adds its file and Git searches (`--repo-files 10000`).
+- Each run adds a line to `bench/baselines.jsonl` and rewrites `bench/changes.md`.
+- "First" is the first run for a fixture, not a cold disk. "Warm" still starts a new process.
+- A hook time is the time from a command to the next prompt. The overhead subtracts the same shell without hooks.
+- The model is not installed in the temporary folders, so both programs search by keywords.
