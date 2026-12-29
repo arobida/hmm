@@ -324,7 +324,7 @@ Inline app on the phase 5 picker and `theme`, with more rows than the picker. Vi
 | D2 | How does content search work without `fff`? | Decided: call `rg` when it is installed, else scan with `walk` | Done |
 | D3 | Is an approximate vector index needed? | Decided: no, use the `themble` method | Done |
 | D4 | Does workflow scheduling use the OS scheduler or an `hmm` process? | OS scheduler | Before 7.5 |
-| D5 | Keep the sparse model of the `themble` method? It lowers the benchmark scores for shell history and adds 15 to 35 ms. | Keep it, because the user chose the `themble` method | The user decides |
+| D5 | Keep the sparse model of the `themble` method? It never raised a benchmark score for shell history and adds 15 to 35 ms. | Decided by the user: keep it | Done |
 
 ## Left out on purpose
 
