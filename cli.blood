@@ -34,6 +34,7 @@ pub enum Action {
     Health { json: bool },
     /// `mode` is "history", "suggest", "tldr", "files" or "grep".
     Pick { mode: str, query: str },
+    Workspace,
     /// The `@` completion of the shell hooks.
     Complete { word: str, limit: u64 },
     /// `keys` is "" to ask; `potion` is "" for the bundled model.
@@ -62,14 +63,15 @@ pub fn help_text(topic: str) -> str {
         "health" => "usage: hmm health [--json]\n\nChecks the paths, config, database, models and cache.\n",
         "context" => "usage: hmm context [--dir PATH] [--json]\n\nShows the repository and projects of the directory.\n",
         "pick" => "usage: hmm pick [--suggest | --tldr | --files | --grep] [--] [QUERY...]\n\nOpens the inline picker and prints the choice; it never runs it.\n--suggest starts with suggestions, --tldr with command examples, --files with\nfiles and --grep with file contents. A path is printed quoted, with status 10.\n",
+        "workspace" | "ws" => "usage: hmm workspace (short: hmm ws)\n\nOpens projects, sessions, files and Git on one inline screen and prints the choice; it never runs\nit. Type hmmws (from the shell hook) to change folder or put the choice on the next prompt.\n",
         "complete" => "usage: hmm complete --word @WORD [--limit N]\n\nPrints the paths that complete the word, quoted. The shell hooks call this.\n",
         "init" => "usage: hmm init [--keys LIST|none] [--potion DIR | --default]\n\nWrites the config. LIST is up,ctrl-r,left,right,ctrl-t,ctrl-g,ctrl-o; all are off by\ndefault. --potion names another dense model, --default the bundled one.\n",
-        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  search      search the history\n  reindex     rebuild the search cache\n  indexes     list or remove search caches\n  health      check the installation\n  pick        choose a command at the prompt\n  init        choose keys and the model\n  workflow    save, run and schedule chains of commands\n  mcp         serve an AI agent, read-only\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
+        _ => "usage: hmm COMMAND\n\n  record      store one command (used by the shell hooks)\n  shell-init  print the shell hooks\n  history     list stored commands\n  import      import from smcli, Atuin or JSONL\n  prune       remove commands that the filter refuses\n  suggest     suggest the next command\n  context     show the repository and projects of a directory\n  search      search the history\n  reindex     rebuild the search cache\n  indexes     list or remove search caches\n  health      check the installation\n  pick        choose a command at the prompt\n  workspace   projects, sessions, files and Git on one screen (short: ws)\n  init        choose keys and the model\n  workflow    save, run and schedule chains of commands\n  mcp         serve an AI agent, read-only\n  help        show this text\n\n'hmm COMMAND --help' shows one command. 'hmm --version' shows the version.\n",
     }
 }
 
 priv fn is_topic(name: str) -> bool {
-    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context" || name == "search" || name == "reindex" || name == "indexes" || name == "health" || name == "pick" || name == "init" || name == "complete" || name == "mcp" || name == "workflow"
+    name == "record" || name == "shell-init" || name == "history" || name == "import" || name == "prune" || name == "suggest" || name == "context" || name == "search" || name == "reindex" || name == "indexes" || name == "health" || name == "pick" || name == "workspace" || name == "ws" || name == "init" || name == "complete" || name == "mcp" || name == "workflow"
 }
 
 priv fn usage(message: str) -> Action fails { UsageError } {
@@ -160,6 +162,7 @@ pub fn parse_args(args: Vec<str>) -> Action fails { UsageError } {
             Action.Indexes { prune, json }
         },
         "pick" => parse_pick(rest)?,
+        "workspace" | "ws" => if rest.is_empty() { .Workspace } else { usage("usage: hmm workspace")? },
         "complete" => parse_complete(rest)?,
         "init" => parse_init(rest)?,
         "health" => {

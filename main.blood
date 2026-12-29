@@ -2,10 +2,10 @@ namespace hmm
 
 priv const VERSION: str = "0.1.0"
 
-// shortcut: user_from_uid is BSD and macOS only; use getpwuid_r when hmm must build on Linux.
 priv extern service Accounts {
     fn uid() -> u32 = "getuid"
-    fn name_of(uid: u32, nouser: i32) -> Option<std.ffi.CStr> = "user_from_uid"
+    /// In `accounts.c`.
+    fn name_of(uid: u32, mut out: [u8]) -> i32 = "hmm_user_name"
     fn isatty(fd: i32) -> i32 = "isatty"
 }
 
@@ -20,11 +20,12 @@ priv enum CliError {
 
 /// The user smcli records runs under: the account name, else $USER.
 priv fn user_name() -> str needs { Accounts, std.sys.Env } {
-    if Accounts.name_of(Accounts.uid(), 1) is .Some(c) {
-        let name = c.to_str() catch { std.Malformed { .. } => "unknown" }
-        if !name.is_empty() {
-            return name
-        }
+    let buffer: Vec<u8> = []
+    for _ in 0..256 { buffer.push(0) }
+    let length = Accounts.name_of(Accounts.uid(), mut buffer[0..256])
+    if length > 0 {
+        buffer.truncate(length.to_u64())
+        return std.text.from_utf8(buffer) catch { std.Malformed { .. } => "unknown" }
     }
     std.sys.Env.var("USER") ?? "unknown"
 }
@@ -486,6 +487,86 @@ priv fn home_folder() -> str needs { std.sys.Env } {
 /// and 0 with no output when the examples are cancelled. 10 is a quoted path to insert at the
 /// cursor, 11 a command to edit at its `@`, 12 a folder to go to, and 13 an example chosen
 /// inside the history picker: the shell then puts the cursor on its first `@`.
+/// What the picker and the workspace need to know before their background tasks start.
+priv fn pick_setup(config: Config, database: str, directory: str, move line: str) -> PickSetup needs { std.sys.Host, Accounts } fails { std.sys.IoError, ConfigError, CliError, RankError } {
+    let cache = cache_dir()?
+    // Without a folder for the cache, only the models are of no use.
+    try { make_private_dir(cache)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(escape_controls("hmm: cannot create $cache: $kind")),
+    }
+    let binary = std.sys.Process.self_path()?
+    PickSetup {
+        database: database.clone(),
+        dense_dir: dense_model_dir(config, binary)?,
+        sparse_dir: sparse_model_dir(),
+        cache: move cache,
+        binary: move binary,
+        directory: directory.clone(),
+        user: user_name(),
+        session: std.sys.Env.var("HMM_SESSION"),
+        path: std.sys.Env.var("PATH"),
+        off: parse_ranking_off(std.sys.Env.var("HMM_RANKING_OFF") ?? "")?,
+        now: epoch_now(),
+        line: move line,
+        home: home_folder(),
+        user_ignore: ignore_patterns(config)?,
+    }
+}
+
+/// `hmm workspace`. The result and its exit code are the picker's, so the `hmmws` hook acts on it.
+priv fn run_workspace_command() -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, ConfigError, CliError, bsqlite.Error, StoreError, RankError } {
+    let config = load_settings()?
+    let shell = std.sys.Env.var("HMM_SHELL") ?? ""
+    let before = std.sys.Env.var("HMM_LBUFFER")
+    let database = database_path()?
+    let directory = working_directory(.None)?
+    let setup = pick_setup(config, database, directory, "")?
+    let home = real_folder(home_folder())
+    setup.home = home.clone()
+    // The folders of the database are the first frame; the checks of each come later.
+    let first: Vec<PickRow> = []
+    if std.sys.Fs.exists(database)? {
+        let db = open_history()?
+        defer bsqlite.Database.close(move db)
+        for folder in space_folders(mut db)? { first.push(folder_row(folder, "", home, setup.now, false)) }
+    }
+    let here = project_of(directory) ?? real_folder(directory)
+    let colors = config.at_completion_ls_colors && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let files = FileState {
+        cwd: directory.clone(),
+        home: home.clone(),
+        ctrl_g: config.ctrl_g_key,
+        ls: if colors { .Some(LsColors.parse(std.sys.Env.var("LS_COLORS") ?? "")) } else { .None },
+    }
+    let (end, outcome) = run_workspace(setup, Workspace.new(here, home, setup.now, move files, move first))
+    if end == .NoTerminal { fail CliError.NoTerminal }
+    let .Some(chosen) = move outcome else { return 1 }
+    match move chosen {
+        .Folder(path) => {
+            if !std.sys.Fs.exists(path)? {
+                std.sys.Stdio.eprintln("hmm: this folder is gone")
+                return 1
+            }
+            write("$path\n")?
+            12
+        },
+        .Command(text) => {
+            write("$text\n")?
+            0
+        },
+        .File(picked) => insert_file(picked, directory, before, shell)?,
+        .GitCommand { verb, picked } => {
+            let path = insert_path(picked.scope, picked.text, directory)
+            if !shell.is_empty() && !insertable(before ?? "\"", shell) || !insertable_name(path) {
+                std.sys.Stdio.eprintln("hmm: cannot insert this name safely")
+                return 1
+            }
+            write("git $verb -- ${quote_word(path, if shell.is_empty() { "bash" } else { shell })}\n")?
+            0
+        },
+    }
+}
+
 priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Accounts, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { std.sys.IoError, ConfigError, CliError, bsqlite.Error, StoreError, RankError } {
     let config = load_settings()?
     let examples = mode == "tldr"
@@ -506,30 +587,9 @@ priv fn run_pick_command(mode: str, words: str) -> u8 needs { std.sys.Host, Acco
         defer bsqlite.Database.close(move db)
         first = pick_history(mut db, .Some(PICK_FIRST))?
     }
-    let cache = cache_dir()?
-    // Without a folder for the cache, only the models are of no use.
-    try { make_private_dir(cache)? } catch {
-        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln(escape_controls("hmm: cannot create $cache: $kind")),
-    }
     let directory = working_directory(.None)?
-    let now = epoch_now()
-    let binary = std.sys.Process.self_path()?
-    let setup = PickSetup {
-        database: database.clone(),
-        dense_dir: dense_model_dir(config, binary)?,
-        sparse_dir: sparse_model_dir(),
-        cache: move cache,
-        binary: move binary,
-        directory: directory.clone(),
-        user: user_name(),
-        session: std.sys.Env.var("HMM_SESSION"),
-        path: std.sys.Env.var("PATH"),
-        off: parse_ranking_off(std.sys.Env.var("HMM_RANKING_OFF") ?? "")?,
-        now,
-        line: move line,
-        home: home_folder(),
-        user_ignore: ignore_patterns(config)?,
-    }
+    let setup = pick_setup(config, database, directory, move line)?
+    let now = setup.now
     let start: PickMode = if examples { .Examples } else if mode == "suggest" { .Suggest } else if mode == "files" { .Files } else if mode == "grep" { .Grep } else { .History }
     let colors = config.at_completion_ls_colors && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
     let state = FileState {
@@ -757,6 +817,7 @@ priv fn execute(action: Action) -> u8 needs { std.sys.Host, Accounts, std.os.Lib
         .Indexes { prune, json } => run_indexes(prune, json)?,
         .Health { json } => return run_health(json)?,
         .Pick { mode, query } => return run_pick_command(mode, query)?,
+        .Workspace => return run_workspace_command()?,
         .Complete { word, limit } => return run_complete(word, limit)?,
         .Init { keys, potion } => run_init(keys, potion)?,
         .Mcp => {

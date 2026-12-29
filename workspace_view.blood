@@ -1,0 +1,708 @@
+// `hmm workspace`: one inline screen with four views (docs/workspace.md). Its rows, filter and file
+// screens are the picker's; this file adds the other lists and the moves between them. It prints
+// nothing and runs nothing: `main` turns the outcome into output for the shell hook.
+namespace hmm
+
+const SPACE_ROWS: u16 = 14
+const SPACE_FREQUENT: u64 = 100
+
+@derive(Copy, Eq)
+pub enum SpaceView {
+    Projects
+    Sessions
+    Files
+    Git
+}
+
+/// Work for the loading task. `key` names the list that the answer fills.
+pub enum SpaceWant {
+    Projects,
+    Sessions { key: str, folders: Vec<str> },
+    Session { key: str, id: str },
+    Frequent { key: str, folders: Vec<str> },
+    Git { key: str, root: str },
+    Diff { key: str, root: str, path: str },
+}
+
+pub enum SpaceOutcome {
+    Folder(str),
+    /// A command of the history.
+    Command(str),
+    /// A path of the files or Git view.
+    File(Picked),
+    /// The suggested command for a changed file: `git <verb> -- <path>`.
+    GitCommand { verb: str, picked: Picked },
+}
+
+pub struct SpaceList {
+    pub rows: Vec<PickRow> = []
+    pub note: str = ""
+}
+
+pub struct Workspace {
+    /// Holds the query, the cursor and the rows of the list on screen, and the whole files view.
+    pub picker: Picker
+    pub view: SpaceView = .Projects
+    /// The row that `→` opened.
+    pub open: Option<str> = .None
+    /// The selected project, "" before one is selected.
+    pub project: str = ""
+    /// The project, else the folder, the screen was opened in.
+    pub here: str = ""
+    lists: Map<str, SpaceList> = Map.new()
+    /// The folders of the history under each project.
+    folders: Map<str, Vec<str>> = Map.new()
+    gone: Set<str> = Set.new()
+    /// The key that `lists` was last read with.
+    shown_key: str = ""
+    /// The rows that were opened or left, to put the cursor back.
+    places: Map<str, str> = Map.new()
+    /// The user moved or typed in the list of projects, so its cursor row is a choice.
+    chose: bool = false
+    pub wants: Vec<SpaceWant> = []
+    pub outcome: Option<SpaceOutcome> = .None
+}
+
+pub fn Workspace.new(here: str, home: str, now: f64, move files: FileState, move first: Vec<PickRow>) -> Workspace {
+    let w = Workspace { picker: Picker { home: home.clone(), now, files: move files }, here: here.clone() }
+    w.picker.files.scope = here.clone()
+    w.lists.insert("projects", SpaceList { rows: move first })
+    w.wants.push(.Projects)
+    w.show()
+    w
+}
+
+/// The folder that the sessions, files and Git views look at.
+pub fn Workspace.scope(w: Workspace) -> str {
+    if w.project.is_empty() { w.here.clone() } else { w.project.clone() }
+}
+
+priv fn Workspace.project_folders(w: Workspace) -> Vec<str> {
+    if w.project.is_empty() { return [] }
+    if w.folders.lookup(w.project.clone()) is .Some(found) { return found.clone() }
+    [w.project.clone()]
+}
+
+fn Workspace.list_key(w: Workspace) -> str {
+    let open = if w.open is .Some(row) { row.clone() } else { "" }
+    match w.view {
+        .Projects => if w.open.is_none() { "projects" } else { "frequent\0$open" },
+        .Sessions => if w.open.is_none() { "sessions\0${w.project}" } else { "session\0$open" },
+        .Git => if w.open.is_none() { "git\0${w.scope()}" } else { "diff\0${w.scope()}\0$open" },
+        .Files => "files",
+    }
+}
+
+priv fn Workspace.ask(mut w: Workspace, key: str) {
+    let open = if w.open is .Some(row) { row.clone() } else { "" }
+    let k = key.clone()
+    match w.view {
+        .Projects => if w.open.is_some() { w.wants.push(.Frequent { key: move k, folders: w.project_folders() }) },
+        .Sessions => if w.open.is_none() { w.wants.push(.Sessions { key: move k, folders: w.project_folders() }) } else { w.wants.push(.Session { key: move k, id: move open }) },
+        .Git => if w.open.is_none() { w.wants.push(.Git { key: move k, root: w.scope() }) } else { w.wants.push(.Diff { key: move k, root: w.scope(), path: move open }) },
+        .Files => {},
+    }
+}
+
+/// Puts the list of the view on screen, with an empty filter and the cursor where it was.
+priv fn Workspace.show(mut w: Workspace) {
+    w.picker.query = ""
+    w.picker.status = ""
+    w.picker.meant = false
+    w.picker.cursor = 0
+    if w.view == .Files {
+        w.picker.waiting = false
+        if w.gone.contains(w.scope()) {
+            w.picker.mode = .History
+            w.picker.history = []
+            w.picker.status = "this folder is gone"
+            w.picker.refilter()
+        } else {
+            w.picker.enter(.Files)
+        }
+        return
+    }
+    w.picker.mode = .History
+    let key = w.list_key()
+    w.shown_key = key.clone()
+    w.picker.history = []
+    w.picker.waiting = true
+    if w.lists.lookup(key.clone()) is .Some(list) {
+        w.picker.history = list.rows.clone()
+        w.picker.status = list.note.clone()
+        w.picker.waiting = false
+    } else {
+        w.ask(key)
+    }
+    let held: Option<str> = .None
+    if w.places.lookup(key.clone()) is .Some(at) { held = .Some(at.clone()) }
+    w.picker.hold(held)
+}
+
+priv fn Workspace.remember(mut w: Workspace) {
+    if w.view == .Files { return }
+    if w.picker.selected() is .Some(row) { w.places.insert(w.list_key(), row.key.clone()) }
+}
+
+priv fn Workspace.select_project(mut w: Workspace, root: str) {
+    if w.project == root { return }
+    w.project = root.clone()
+    w.picker.files.scope = root.clone()
+    w.picker.queries = ["", "", ""]
+}
+
+pub fn Workspace.go(mut w: Workspace, view: SpaceView) {
+    w.remember()
+    // The cursor row of the projects view is the selection, once the user chose it.
+    if w.view == .Projects && w.open.is_none() && w.chose && w.picker.selected() is .Some(row) { w.select_project(row.key.clone()) }
+    w.view = view
+    w.open = .None
+    w.picker.files.file = ""
+    w.show()
+}
+
+priv fn Workspace.open_row(mut w: Workspace) {
+    if w.open.is_some() { return }
+    let .Some(row) = w.picker.selected() else { return }
+    let key = row.key.clone()
+    w.remember()
+    if w.view == .Projects { w.select_project(key.clone()) }
+    w.open = .Some(move key)
+    w.show()
+}
+
+priv fn Workspace.back(mut w: Workspace) {
+    w.remember()
+    w.open = .None
+    w.show()
+}
+
+/// New rows from the loading task, or from the files task.
+pub fn Workspace.receive(mut w: Workspace, move news: PickNews) -> Flow {
+    if news is .Space { .. } {
+        if move news is .Space { key, rows, note, folders } {
+            if key == "projects" {
+                w.gone = Set.new()
+                for row in rows {
+                    if row.dim { let _new = w.gone.insert(row.key.clone()) }
+                }
+                for (root, dirs) in folders { w.folders.insert(root.clone(), dirs.clone()) }
+            }
+            let held = w.picker.held()
+            let shown = w.view != .Files && key == w.list_key()
+            w.lists.insert(key.clone(), SpaceList { rows: rows.clone(), note: note.clone() })
+            if shown {
+                w.picker.history = move rows
+                w.picker.status = move note
+                w.picker.waiting = false
+                w.picker.hold(held)
+            }
+        }
+        return .Stay
+    }
+    w.picker.receive(move news)
+    let flow = if w.view == .Files { w.picker.accepted() } else { .Stay }
+    if flow == .Done { w.take_file() }
+    flow
+}
+
+priv fn Workspace.take_file(mut w: Workspace) {
+    if w.picker.choose() is .Some(picked) { w.outcome = .Some(.File(move picked)) }
+}
+
+priv fn Workspace.git_pick(w: Workspace) -> Option<(str, Picked)> {
+    // The diff view acts on the file that was opened.
+    let path = if w.open is .Some(open) { open.clone() } else {
+        let .Some(row) = w.picker.selected() else { return .None }
+        row.key.clone()
+    }
+    let staged = false
+    if w.lists.lookup("git\0${w.scope()}") is .Some(list) {
+        for row in list.rows {
+            if row.key == path { staged = row.line == 1 }
+        }
+    }
+    let root = w.scope()
+    if w.lists.lookup("root\0$root") is .Some(found) { root = found.note.clone() }
+    .Some((if staged { "restore --staged" } else { "add" }, Picked { mode: .Files, text: path.clone(), key: path.clone(), query: "", semantic: false, scope: move root }))
+}
+
+priv fn Workspace.enter_row(mut w: Workspace) -> Flow {
+    let .Some(row) = w.picker.selected() else { return .Stay }
+    match w.view {
+        .Projects => {
+            if w.open.is_some() {
+                w.outcome = .Some(.Command(row.insert.clone()))
+            } else if row.dim {
+                w.picker.status = "this folder is gone"
+                return .Stay
+            } else {
+                w.outcome = .Some(.Folder(row.key.clone()))
+            }
+        },
+        .Sessions => {
+            if w.open.is_none() {
+                w.open_row()
+                return .Stay
+            }
+            w.outcome = .Some(.Command(row.insert.clone()))
+        },
+        .Git => {
+            let .Some((_, picked)) = w.git_pick() else { return .Stay }
+            w.outcome = .Some(.File(move picked))
+        },
+        .Files => return .Stay,
+    }
+    .Done
+}
+
+/// One key or paste. Ctrl-C is handled by the screen.
+pub fn Workspace.key(mut w: Workspace, event: terminal.Event) -> Flow {
+    let .Key { code, mods, .. } = event else { return .Stay }
+    let shift = mods & 1 != 0
+    let alt = mods & 2 != 0
+    let ctrl = mods & 4 != 0
+    if ctrl && code == 'd' { return .Cancel }
+    if code == terminal.KEY_ESCAPE {
+        if !w.picker.query.is_empty() {
+            w.picker.query = ""
+            w.picker.edited()
+        } else if w.view == .Files && w.picker.mode == .Grep {
+            let _ = w.picker.file_key(terminal.KEY_TAB, 1)
+        } else if w.view == .Files && w.picker.files.scope.starts_with("${w.scope()}/") {
+            let _ = w.picker.file_key(terminal.KEY_TAB, 1)
+        } else if w.open.is_some() {
+            w.back()
+        } else {
+            return .Cancel
+        }
+        return .Stay
+    }
+    if code == terminal.KEY_TAB {
+        let views: [SpaceView; 4] = [.Projects, .Sessions, .Files, .Git]
+        let at: u64 = match w.view { .Projects => 0, .Sessions => 1, .Files => 2, .Git => 3 }
+        w.go(views[(at + if shift { 3 } else { 1 }) % 4])
+        return .Stay
+    }
+    if alt && !ctrl && code >= '1' && code <= '4' {
+        w.go(if code == '1' { .Projects } else if code == '2' { .Sessions } else if code == '3' { .Files } else { .Git })
+        return .Stay
+    }
+    if w.view == .Files {
+        if ctrl && (code == 'r' || code == 'o') { return .Stay }
+        if w.picker.mode == .History { return .Stay }
+        if code == terminal.KEY_RIGHT {
+            let _ = w.picker.file_key(terminal.KEY_TAB, 0)
+            return .Stay
+        }
+        if code == terminal.KEY_LEFT {
+            let _ = w.picker.file_key(terminal.KEY_TAB, 1)
+            return .Stay
+        }
+        let flow = w.picker.key(event)
+        if flow == .Done { w.take_file() }
+        return flow
+    }
+    if code == terminal.KEY_RIGHT {
+        w.open_row()
+    } else if code == terminal.KEY_LEFT {
+        if w.open.is_some() { w.back() }
+    } else if code == terminal.KEY_ENTER {
+        return w.enter_row()
+    } else if ctrl && code == 'y' {
+        if w.view != .Git { return .Stay }
+        let .Some((verb, picked)) = w.git_pick() else { return .Stay }
+        w.outcome = .Some(.GitCommand { verb: move verb, picked: move picked })
+        return .Done
+    } else if (!ctrl && !alt) || (ctrl && (code == 'u' || code == 'h')) {
+        if w.view == .Projects && w.open.is_none() { w.chose = true }
+        let _ = w.picker.key(event)
+    }
+    .Stay
+}
+
+// ---- view ----
+
+priv fn space_hints(w: Workspace) -> Vec<Hint> {
+    let hints: Vec<Hint> = []
+    match w.view {
+        .Projects => if w.open.is_none() {
+            hints.push(Hint { key: "⏎", label: "cd" })
+            hints.push(Hint { key: "→", label: "commands" })
+        } else {
+            hints.push(Hint { key: "⏎", label: "insert" })
+            hints.push(Hint { key: "←", label: "back" })
+        },
+        .Sessions => if w.open.is_none() {
+            hints.push(Hint { key: "⏎", label: "open" })
+        } else {
+            hints.push(Hint { key: "⏎", label: "insert" })
+            hints.push(Hint { key: "←", label: "back" })
+        },
+        .Files => {
+            hints.push(Hint { key: "⏎", label: "insert" })
+            hints.push(Hint { key: "→", label: "open" })
+            hints.push(Hint { key: "←", label: "up" })
+        },
+        .Git => {
+            hints.push(Hint { key: "⏎", label: "path" })
+            hints.push(Hint { key: "^Y", label: "command" })
+            hints.push(Hint { key: if w.open.is_none() { "→" } else { "←" }, label: if w.open.is_none() { "diff" } else { "back" } })
+        },
+    }
+    hints.push(Hint { key: "TAB", label: "view" })
+    hints.push(Hint { key: "ESC", label: "close" })
+    hints
+}
+
+pub fn space_view(w: Workspace) -> Panel {
+    let p = w.picker
+    let (title, japanese, tab): (str, str, u64) = match w.view {
+        .Projects => (if w.open.is_none() { "projects" } else { "commands" }, "案件", 0),
+        .Sessions => (if w.open.is_none() { "sessions" } else { "session" }, "端末", 1),
+        .Files => ("files", "書類", 2),
+        .Git => (if w.open.is_none() { "git" } else { "diff" }, "差分", 3),
+    }
+    let panel = Panel { title: move title, japanese: move japanese }
+    if w.view == .Files && p.mode != .History {
+        panel = file_view(p)
+        panel.title = if p.mode == .Grep { "content" } else { "files" }
+        panel.japanese = "書類"
+    } else {
+        let start = if p.cursor > SPACE_ROWS.to_u64() { p.cursor - SPACE_ROWS.to_u64() } else { 0 }
+        let end = std.num.min(p.shown.len(), p.cursor + SPACE_ROWS.to_u64())
+        let words = query_words(p.query)
+        for i in start..end {
+            let row = p.row(p.shown[i])
+            panel.items.push(Item { text: row.label.clone(), detail: row.detail.clone(), matches: marks(row.lower, words.view_of()), mark: if row.mark.is_empty() { " " } else { row.mark.clone() }, minor: true, dim: row.dim })
+        }
+        panel.cursor = p.cursor - start
+        panel.total = p.history.len()
+        panel.matched = .Some(p.shown.len())
+        panel.query = p.query.clone()
+        panel.note = p.status.clone()
+        panel.busy = p.waiting
+        if panel.note.is_empty() && !p.waiting && p.history.is_empty() {
+            panel.note = match w.view {
+                .Projects => "no projects yet",
+                .Sessions => "no sessions yet",
+                .Git => "nothing changed",
+                .Files => "",
+            }
+        }
+    }
+    panel.number = "0${tab + 1}"
+    panel.tabs = ["projects", "sessions", "files", "git"]
+    panel.tab = tab
+    panel.hints = space_hints(w)
+    panel
+}
+
+// ---- queries ----
+
+/// `?,?,?` for `count` values.
+priv fn marks_for(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(if i == 0 { "?" } else { ",?" }) }
+    out
+}
+
+priv fn text_values(texts: Vec<str>) -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for t in texts { out.push(bsqlite.OwnedVal.Text(std.bytes.of_str(t))) }
+    out
+}
+
+priv fn space_row(key: str, label: str, detail: str) -> PickRow {
+    PickRow { key: key.clone(), insert: key.clone(), label: label.clone(), lower: std.text.ascii_lower_str(label), detail: detail.clone() }
+}
+
+priv fn counted(n: i64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// A folder of the history: its newest use and number of commands.
+pub struct SpaceFolder {
+    pub path: str
+    pub at: f64
+    pub runs: i64
+}
+
+/// The folders where commands ran, by recent use.
+pub fn space_folders(mut db: bsqlite.Database) -> Vec<SpaceFolder> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query("select directory, max(started_at), count(*) from commands where deleted_at is null group by directory order by 2 desc")?
+    let out: Vec<SpaceFolder> = []
+    for i in 0..rows.len() {
+        out.push(SpaceFolder { path: text_at(rows, i, 0)?, at: real_at(rows, i, 1)?, runs: int_at(rows, i, 2)? })
+    }
+    out
+}
+
+pub fn folder_row(f: SpaceFolder, branch: str, home: str, now: f64, gone: bool) -> PickRow {
+    let detail = "${age_text(now - f.at)}  ${counted(f.runs, "cmd")}"
+    if !branch.is_empty() { detail = "$branch  $detail" }
+    if gone { detail = "gone  $detail" }
+    let row = space_row(f.path, home_relative(f.path, home), detail)
+    row.dim = gone
+    if gone { row.mark = "-" }
+    row
+}
+
+/// The sessions with a command in `folders`, newest first; all sessions without a folder.
+pub fn space_sessions(mut db: bsqlite.Database, folders: Vec<str>, home: str, now: f64) -> Vec<PickRow> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let within = if folders.is_empty() { "" } else { " and c.session in (select session from commands where deleted_at is null and directory in (${marks_for(folders.len())}))" }
+    // With one min(), the folder comes from the row that has it: where the session started.
+    let rows = db.query_params("select c.session, s.shell, min(c.started_at), count(*), sum(c.exit_code != 0), c.directory from commands c join sessions s on s.id = c.session where c.deleted_at is null$within group by c.session order by 3 desc", text_values(folders))?
+    let out: Vec<PickRow> = []
+    for i in 0..rows.len() {
+        let failed = int_at(rows, i, 4)?
+        let detail = "${age_text(now - real_at(rows, i, 2)?)}  ${counted(int_at(rows, i, 3)?, "cmd")}  $failed failed"
+        let row = space_row(text_at(rows, i, 0)?, "${text_at(rows, i, 1)?}  ${home_relative(text_at(rows, i, 5)?, home)}", detail)
+        if failed > 0 { row.mark = "x" }
+        out.push(move row)
+    }
+    out
+}
+
+/// The commands of a session, newest first.
+pub fn space_commands(mut db: bsqlite.Database, session: str, now: f64) -> Vec<PickRow> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    let rows = db.query_params("select $PICK_COLUMNS from commands where session = ? and deleted_at is null order by started_at desc, id desc", text_values([session.clone()]))?
+    let out: Vec<PickRow> = []
+    for i in 0..rows.len() {
+        let row = pick_row(command_key(text_at(rows, i, 0)?, opt_text_at(rows, i, 1)?), "", real_at(rows, i, 3)?, int_at(rows, i, 4)?)
+        row.key = "$i"
+        row.detail = age_text(now - row.at)
+        if row.failed { row.mark = "x" }
+        out.push(move row)
+    }
+    out
+}
+
+/// The commands that ran most in `folders`.
+pub fn space_frequent(mut db: bsqlite.Database, folders: Vec<str>) -> Vec<PickRow> needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    if folders.is_empty() { return [] }
+    let rows = db.query_params("select command, expanded_command, count(*), max(started_at) from commands where deleted_at is null and directory in (${marks_for(folders.len())}) group by command order by 3 desc, 4 desc limit $SPACE_FREQUENT", text_values(folders))?
+    let out: Vec<PickRow> = []
+    for i in 0..rows.len() {
+        let command = text_at(rows, i, 0)?
+        if is_own_command(command) { continue }
+        let row = pick_row(command_key(command, opt_text_at(rows, i, 1)?), "", 0.0, 0)
+        row.detail = "${int_at(rows, i, 2)?}×"
+        out.push(move row)
+    }
+    out
+}
+
+priv fn folder_exists(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError {} => return false }
+    info.kind == .Dir
+}
+
+/// The project that a folder belongs to: its repository, else the nearest manifest.
+pub fn project_of(folder: str) -> Option<str> needs { std.sys.Fs } {
+    if repository_root(folder) is .Some(root) { return .Some(move root) }
+    let context = discover_context(folder)
+    if context.projects.is_empty() { return .None }
+    .Some(context.projects[0].root.clone())
+}
+
+/// One row for each project of the folders, newest first. A folder that is gone stays, dimmed.
+pub fn space_projects(folders: Vec<SpaceFolder>, home: str, now: f64) -> (Vec<PickRow>, Vec<(str, Vec<str>)>) needs { std.sys.Fs } {
+    let found: Vec<SpaceFolder> = []
+    let at: Map<str, u64> = Map.new()
+    let inside: Vec<Vec<str>> = []
+    let gone: Set<str> = Set.new()
+    for f in folders {
+        let root = f.path.clone()
+        if !folder_exists(f.path) {
+            let _new = gone.insert(root.clone())
+        } else if project_of(f.path) is .Some(project) {
+            root = project
+        } else {
+            continue
+        }
+        if at.lookup(root.clone()) is .Some(i) {
+            found[i].runs += f.runs
+            inside[i].push(f.path.clone())
+        } else {
+            at.insert(root.clone(), found.len())
+            found.push(SpaceFolder { path: move root, at: f.at, runs: f.runs })
+            inside.push([f.path.clone()])
+        }
+    }
+    let rows: Vec<PickRow> = []
+    let under: Vec<(str, Vec<str>)> = []
+    for i in 0..found.len() {
+        let missing = gone.contains(found[i].path.clone())
+        let branch = ""
+        if !missing && discover_context(found[i].path).repository is .Some(repository) {
+            branch = repository.branch ?? repository.head ?? ""
+        }
+        rows.push(folder_row(found[i], branch, home, now, missing))
+        under.push((found[i].path.clone(), inside[i].clone()))
+    }
+    (rows, under)
+}
+
+priv fn state_word(c: GitChange) -> (str, str) {
+    if c.index == "?" { return ("?", "untracked") }
+    if c.index == "U" || c.tree == "U" { return ("U", "conflict") }
+    let letter = if c.tree == "." { c.index.clone() } else { c.tree.clone() }
+    let word = match letter {
+        "M" => "modified",
+        "A" => "added",
+        "D" => "deleted",
+        "R" => "renamed",
+        "C" => "copied",
+        _ => "changed",
+    }
+    (move letter, if c.tree == "." { "staged $word" } else { word })
+}
+
+/// A changed file. `line` is 1 when everything in it is staged.
+pub fn change_row(c: GitChange) -> PickRow {
+    let (mark, word) = state_word(c)
+    let row = space_row(c.path, c.path, word)
+    row.mark = move mark
+    if c.tree == "." { row.line = 1 }
+    row
+}
+
+// ---- background ----
+
+priv fn space_news(key: str, rows: Vec<PickRow>, note: str) -> PickNews {
+    .Space { key: key.clone(), rows: rows.clone(), note: note.clone(), folders: [] }
+}
+
+priv fn space_database(setup: PickSetup) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    if !std.sys.Fs.exists(setup.database)? { return .None }
+    .Some(open_store(setup.database)?)
+}
+
+priv fn space_answer(setup: PickSetup, env: Vec<str>, want: SpaceWant) -> Vec<PickNews> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, bsqlite.Error, StoreError } {
+    match want {
+        .Projects => {
+            let folders: Vec<SpaceFolder> = []
+            if space_database(setup)? is .Some(db) {
+                defer bsqlite.Database.close(move db)
+                folders = space_folders(mut db)?
+            }
+            let (rows, under) = space_projects(folders, setup.home, setup.now)
+            [.Space { key: "projects", rows: move rows, note: "", folders: move under }]
+        },
+        .Sessions { key, folders } => {
+            let .Some(db) = space_database(setup)? else { return [space_news(key, [], "")] }
+            defer bsqlite.Database.close(move db)
+            [space_news(key, space_sessions(mut db, folders, setup.home, setup.now)?, "")]
+        },
+        .Session { key, id } => {
+            let .Some(db) = space_database(setup)? else { return [space_news(key, [], "")] }
+            defer bsqlite.Database.close(move db)
+            [space_news(key, space_commands(mut db, id, setup.now)?, "")]
+        },
+        .Frequent { key, folders } => {
+            let .Some(db) = space_database(setup)? else { return [space_news(key, [], "")] }
+            defer bsqlite.Database.close(move db)
+            [space_news(key, space_frequent(mut db, folders)?, "")]
+        },
+        .Git { key, root } => {
+            if !folder_exists(root) { return [space_news(key, [], "this folder is gone")] }
+            let context = discover_context(root)
+            let .Some(repository) = context.repository.clone() else { return [space_news(key, [], "not a Git repository")] }
+            let .Some(changes) = read_git_changes(env, repository.root) else { return [space_news(key, [], "Git is not run: it failed, or the repository sets filter programs")] }
+            let note = repository.branch ?? repository.head ?? ""
+            if repository.operation is .Some(doing) { note = "$note · $doing in progress" }
+            let rows: Vec<PickRow> = []
+            for c in changes { rows.push(change_row(c)) }
+            // Git names paths from the root of the repository, which the scope may be below.
+            [space_news("root\0$root", [], repository.root), space_news(key, rows, note)]
+        },
+        .Diff { key, root, path } => {
+            let top = repository_root(root) ?? root.clone()
+            let .Some(lines) = read_git_diff(env, top, path) else { return [space_news(key, [], "Git is not run")] }
+            let rows: Vec<PickRow> = []
+            for i in 0..lines.len() {
+                let row = space_row("$i", lines[i], "")
+                row.insert = path.clone()
+                rows.push(move row)
+            }
+            [space_news(key, rows, if lines.is_empty() { "a new file: no diff yet" } else { "" })]
+        },
+    }
+}
+
+priv fn space_key(want: SpaceWant) -> str {
+    match want {
+        .Projects => "projects",
+        .Sessions { key, .. } | .Session { key, .. } | .Frequent { key, .. } | .Git { key, .. } | .Diff { key, .. } => key.clone(),
+    }
+}
+
+priv fn space_worker(setup: PickSetup, env: Vec<str>, asks: std.sync.Channel<SpaceWant>, closing: std.sync.Atomic<bool>, inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let want = asks.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if closing.load(std.sync.Ordering.Acquire) { break }
+        let key = space_key(want)
+        let found: Option<Vec<PickNews>> = try space_answer(setup, env, want)
+        if move found is .Some(all) {
+            for news in move all { send(inbox, waker, move news) }
+        } else {
+            send(inbox, waker, space_news(key, [], "cannot read this; 'hmm health' checks the database"))
+        }
+    }
+}
+
+priv fn space_forward(mut w: Workspace, asks: std.sync.Channel<SpaceWant>, file_asks: std.sync.Channel<FileWant>) {
+    // Closed only after the screen ends, when nothing is asked any more.
+    for want in move std.mem.take(mut w.wants) { let _ = asks.try_send(move want) }
+    for want in move std.mem.take(mut w.picker.wants) {
+        if move want is .Files(files) { let _ = file_asks.try_send(move files) }
+    }
+}
+
+priv fn space_handle(mut w: Workspace, move input: Input<PickNews>) -> Flow {
+    match move input {
+        .Term(event) => w.key(event),
+        .Data(news) => w.receive(move news),
+    }
+}
+
+/// Draws the workspace until the user chooses or closes.
+pub fn run_workspace(setup: PickSetup, move w: Workspace) -> (ScreenEnd, Option<SpaceOutcome>) needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } {
+    let env = git_environment()
+    let asks: std.sync.Channel<SpaceWant> = std.sync.Channel.new(0)
+    let file_asks: std.sync.Channel<FileWant> = std.sync.Channel.new(0)
+    let inbox = std.sync.Shared.new_mutex<Vec<PickNews>>([])
+    defer std.sync.Shared.release_mutex(move inbox)
+    let closing = std.sync.Atomic.new(false)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    let end = scope {
+        let task = fork {
+            let news = inbox.share()
+            defer std.sync.Shared.release_mutex(move news)
+            space_worker(setup, env, asks, closing, news, waker)
+        }
+        let files_task = fork {
+            let news = inbox.share()
+            defer std.sync.Shared.release_mutex(move news)
+            files_worker(setup, file_asks, closing, news, waker)
+        }
+        space_forward(mut w, asks, file_asks)
+        let end = run_screen(mut w, SPACE_ROWS, { w => space_view(w) }, { mut w, move i => {
+            let flow = space_handle(mut w, move i)
+            space_forward(mut w, asks, file_asks)
+            flow
+        } }, inbox, wake)
+        closing.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(file_asks)
+        std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move files_task)
+        end
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move file_asks)
+    let outcome: Option<SpaceOutcome> = .None
+    if end == .Done { outcome = std.mem.take(mut w.outcome) }
+    (end, move outcome)
+}

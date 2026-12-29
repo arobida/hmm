@@ -48,6 +48,10 @@ pub struct Item {
     code: Option<u64> = .None
     /// `detail` may be cut to the cells that `text` leaves free.
     trim: bool = false
+    /// `detail` goes when the terminal is under 60 columns.
+    minor: bool = false
+    /// The row cannot be entered.
+    dim: bool = false
 }
 
 pub struct Hint {
@@ -218,7 +222,7 @@ priv fn query_line(query: str, width: u64, c: Palette) -> Vec<Span> {
 }
 
 priv fn row(item: Item, current: bool, width: u64, c: Palette, colors: Colors) -> Vec<Span> {
-    let base = if current { plate(c, colors) } else { tui.Style {} }
+    let base = if current { plate(c, colors) } else if item.dim { muted(c) } else { tui.Style {} }
     let hit = if current || colors == .Plain {
         tui.Style { foreground: base.foreground, background: base.background, reverse: base.reverse, underline: true, bold: true }
     } else {
@@ -231,7 +235,7 @@ priv fn row(item: Item, current: bool, width: u64, c: Palette, colors: Colors) -
     put(mut line, mut left, if current { "▶" } else { " " }, base)
     put(mut line, mut left, if mark.is_empty() { " " } else { mark.clone() }, base)
     put(mut line, mut left, " ", base)
-    let detail = clean(item.detail)
+    let detail = if item.minor && width < 60 { "" } else { clean(item.detail) }
     let body = clean(item.text)
     if item.trim {
         // The command comes first; a description of a few letters says nothing.

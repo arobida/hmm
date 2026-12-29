@@ -88,6 +88,8 @@ test "search options" {
 }
 
 test "cli: the files screens and @ completion" {
+    assert parse_args(["ws"])? == Action.Workspace && parse_args(["workspace"])? == Action.Workspace
+    assert refused(["ws", "x"])
     assert parse_args(["pick", "--files"])? == Action.Pick { mode: "files", query: "" }
     assert parse_args(["pick", "--grep", "--", "-x"])? == Action.Pick { mode: "grep", query: "-x" }
     assert parse_args(["complete", "--word", "@--help", "--limit", "2"])? == Action.Complete { word: "@--help", limit: 2 }

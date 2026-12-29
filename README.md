@@ -42,6 +42,8 @@ It uses no network and no `sudo`, and it changes no shell file. Run it again to 
 | `hmm history` | Lists commands, newest first |
 | `hmm suggest` | Lists commands to run next in this folder |
 | `hmm pick` | Opens the picker and prints your choice |
+| `hmm` | Opens a menu of the commands |
+| `hmmws` | Opens the workspace: projects, sessions, files and Git. The shell line defines it, so that it can change the folder |
 | `hmm context` | Shows the repository and projects of a folder |
 | `hmm workflow save/list/run/schedule` | Saves and runs chains of commands |
 | `hmm import smcli/atuin/jsonl` | Adds another history |

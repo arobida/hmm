@@ -34,6 +34,10 @@ pub struct PickRow {
     pub note: str = ""
     /// The line of a content match.
     pub line: u64 = 0
+    /// Workspace rows: the right column, the state shape, and a folder that is gone.
+    pub detail: str = ""
+    pub mark: str = ""
+    pub dim: bool = false
 }
 
 /// Work for the background task.
@@ -52,6 +56,8 @@ pub enum PickNews {
     Meaning { query: str, rows: Vec<PickRow>, note: str },
     Examples { query: str, all: bool, rows: Vec<PickRow>, note: str },
     Failed { note: str },
+    /// A list of the workspace, and the folders of each project for the list of projects.
+    Space { key: str, rows: Vec<PickRow>, note: str, folders: Vec<(str, Vec<str>)> },
     /// Rows of the files or content screen. `append` adds them to the rows of the same generation.
     Files { generation: u64, rows: Vec<PickRow>, append: bool, listed: u64, truncated: bool, done: bool, note: str },
 }
@@ -246,6 +252,8 @@ pub fn Picker.receive(mut p: Picker, move news: PickNews) {
             p.complete = true
         },
         .Files { generation, rows, append, listed, truncated, done, note } => p.take_files(generation, move rows, append, listed, truncated, done, note),
+        // Only the workspace asks for these, and it takes them before the picker sees them.
+        .Space { .. } => {},
     }
     p.hold(held)
 }
@@ -391,7 +399,7 @@ pub fn short_directory(directory: str, home: str) -> str {
 }
 
 /// The byte ranges of the query words in `lower`, in order and apart.
-priv fn marks(lower: str, words: [str]) -> Vec<(u64, u64)> {
+fn marks(lower: str, words: [str]) -> Vec<(u64, u64)> {
     let found: Vec<(u64, u64)> = []
     for w in words {
         let at = lower.find(w) catch { NotFound {} => continue }
@@ -666,7 +674,7 @@ priv fn find_examples(setup: PickSetup, set: Examples, engine: Engine, history: 
     .Examples { query: query.clone(), all, rows: place_history(move shown, move formatted, move places), note: move note }
 }
 
-priv fn send(inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker, move news: PickNews) needs { terminal.TermWakeSys } {
+fn send(inbox: std.sync.Shared<std.sync.Mutex<Vec<PickNews>>>, waker: terminal.Waker, move news: PickNews) needs { terminal.TermWakeSys } {
     std.sync.Shared.with_mutex(inbox) { mut n => n.push(move news) }
     let _ = waker.wake()
 }

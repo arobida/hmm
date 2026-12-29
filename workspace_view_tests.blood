@@ -1,0 +1,141 @@
+namespace hmm
+
+priv fn space_run(uuid: str, session: str, at: f64, directory: str, command: str, exit_code: i64) -> Command {
+    Command {
+        uuid: uuid.clone(),
+        session: Session { id: session.clone(), user: "u", host: "h", shell: "zsh" },
+        started_at: at,
+        directory: directory.clone(),
+        command: command.clone(),
+        exit_code,
+    }
+}
+
+priv fn space_fixture(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, StoreError } {
+    let db = open_store(path)?
+    errdefer bsqlite.Database.close(move db)
+    for c in [space_run("a", "s1", 10.0, "/h/app", "cargo test", 1), space_run("b", "s1", 20.0, "/h/app/src", "cargo test", 0), space_run("c", "s2", 30.0, "/h/notes", "ls", 0), space_run("d", "s2", 40.0, "/h/gone", "pwd", 0)] {
+        let _ = insert_command(mut db, c)?
+    }
+    db
+}
+
+priv fn space(mut w: Workspace, code: u32, mods: u8) -> Flow {
+    w.key(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS })
+}
+
+priv fn answer_with(mut w: Workspace, key: str, rows: Vec<PickRow>) {
+    let _ = w.receive(.Space { key: key.clone(), rows: rows.clone(), note: "", folders: [] })
+}
+
+priv fn start() -> Workspace {
+    let first: Vec<PickRow> = [folder_row(SpaceFolder { path: "/h/app", at: 20.0, runs: 2 }, "main", "/h", 100.0, false), folder_row(SpaceFolder { path: "/h/gone", at: 10.0, runs: 1 }, "", "/h", 100.0, true)]
+    let w = Workspace.new("/h/here", "/h", 100.0, FileState { home: "/h" }, move first)
+    let _ = w.receive(.Space { key: "projects", rows: w.picker.history.clone(), note: "", folders: [("/h/app", ["/h/app", "/h/app/src"])] })
+    w
+}
+
+priv fn row_keys(rows: Vec<PickRow>) -> str {
+    let out: Vec<str> = []
+    for r in rows { out.push(r.key.clone()) }
+    std.text.join(out, " ")
+}
+
+test "folders, sessions, their commands and the frequent commands come from the database" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let db = space_fixture("/data/h.db")?
+        defer bsqlite.Database.close(move db)
+        let folders = space_folders(mut db)?
+        assert folders.len() == 4 && folders[0].path == "/h/gone" && folders[3].path == "/h/app"
+        let all = space_sessions(mut db, [], "/h", 100.0)?
+        assert row_keys(all) == "s2 s1"
+        assert all[1].label == "zsh  ~/app" && all[1].mark == "x" && all[1].detail == "1m  2 cmds  1 failed"
+        assert row_keys(space_sessions(mut db, ["/h/app/src"], "/h", 100.0)?) == "s1"
+        assert space_commands(mut db, "s2", 100.0)?[0].insert == "pwd"
+        let often = space_frequent(mut db, ["/h/app", "/h/app/src"])?
+        assert often.len() == 1 && often[0].insert == "cargo test" && often[0].detail == "2×"
+    }
+}
+
+test "projects group the folders of a repository, drop plain folders and dim missing ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/h/app/.git")?
+        std.sys.Fs.make_dir_all("/h/app/src")?
+        std.sys.Fs.make_dir_all("/h/plain")?
+        std.sys.Fs.write("/h/app/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n").view_of().to_vec())?
+        let folders: Vec<SpaceFolder> = [SpaceFolder { path: "/h/gone", at: 30.0, runs: 1 }, SpaceFolder { path: "/h/app/src", at: 20.0, runs: 2 }, SpaceFolder { path: "/h/plain", at: 15.0, runs: 9 }, SpaceFolder { path: "/h/app", at: 10.0, runs: 3 }]
+        let (rows, under) = space_projects(folders, "/h", 100.0)
+        assert row_keys(rows) == "/h/gone /h/app"
+        assert rows[0].dim && rows[0].detail.starts_with("gone")
+        assert rows[1].detail == "main  1m  5 cmds"
+        assert under[1].1.len() == 2
+    }
+}
+
+test "Tab, Shift+Tab and Alt digits move between the views" {
+    let w = start()
+    let _ = space(mut w, terminal.KEY_TAB, 0)
+    assert w.view == .Sessions
+    let _ = space(mut w, terminal.KEY_TAB, 1)
+    let _ = space(mut w, terminal.KEY_TAB, 1)
+    assert w.view == .Git
+    let _ = space(mut w, '1', 2)
+    assert w.view == .Projects
+    let _ = space(mut w, '4', 0)
+    assert w.view == .Projects && w.picker.query == "4"
+}
+
+test "Esc clears the filter, then goes back, then closes" {
+    let w = start()
+    let _ = space(mut w, terminal.KEY_RIGHT, 0)
+    assert w.open == .Some("/h/app") && w.project == "/h/app"
+    answer_with(mut w, w.list_key(), [pick_row("cargo test", "", 0.0, 0)])
+    let _ = space(mut w, 'c', 0)
+    assert space(mut w, terminal.KEY_ESCAPE, 0) == .Stay && w.picker.query == "" && w.open.is_some()
+    assert space(mut w, terminal.KEY_ESCAPE, 0) == .Stay && w.open.is_none()
+    assert space(mut w, terminal.KEY_ESCAPE, 0) == .Cancel
+}
+
+test "Enter changes to a project folder, not to a missing one" {
+    let w = start()
+    let _ = space(mut w, terminal.KEY_DOWN, 0)
+    assert space(mut w, terminal.KEY_ENTER, 0) == .Stay && w.outcome.is_none()
+    assert w.picker.status == "this folder is gone"
+    let _ = space(mut w, terminal.KEY_UP, 0)
+    assert space(mut w, terminal.KEY_ENTER, 0) == .Done
+    assert w.outcome is .Some(.Folder(path)) && path == "/h/app"
+}
+
+test "the cursor row of the projects view is the project of the other views once it was chosen" {
+    let w = start()
+    let _ = space(mut w, '2', 2)
+    assert w.project == "" && w.scope() == "/h/here"
+    let _ = space(mut w, '1', 2)
+    let _ = space(mut w, terminal.KEY_DOWN, 0)
+    let _ = space(mut w, terminal.KEY_UP, 0)
+    let _ = space(mut w, '2', 2)
+    assert w.project == "/h/app" && w.picker.files.scope == "/h/app"
+}
+
+test "a Git row inserts its path, and Ctrl-Y its command" {
+    let w = start()
+    let _ = space(mut w, '4', 2)
+    let staged = change_row(GitChange { index: "M", tree: ".", path: "a b.txt" })
+    let fresh = change_row(GitChange { index: "?", tree: "?", path: "new" })
+    assert staged.mark == "M" && staged.detail == "staged modified" && fresh.detail == "untracked"
+    answer_with(mut w, "git\0/h/here", [staged, fresh])
+    assert space(mut w, 'y', 4) == .Done
+    assert w.outcome is .Some(.GitCommand { verb, picked }) && verb == "restore --staged" && picked.text == "a b.txt"
+    let _ = space(mut w, terminal.KEY_DOWN, 0)
+    assert space(mut w, terminal.KEY_ENTER, 0) == .Done
+    assert w.outcome is .Some(.File(path)) && path.text == "new" && path.scope == "/h/here"
+}
+
+test "porcelain -z keeps spaces in names and skips the old name of a rename" {
+    let found = parse_git_changes("1 .M N... 100644 100644 100644 a b my file\x002 R. N... 100644 100644 100644 a b R100 new\0old\0u UU N... 1 2 3 4 a b c both\0? x y\0")
+    assert found.len() == 4
+    assert found[0].path == "my file" && found[0].tree == "M"
+    assert found[1].path == "new" && found[1].index == "R"
+    assert found[2].path == "both" && found[2].index == "U"
+    assert found[3].path == "x y"
+}

@@ -199,8 +199,9 @@ class Term:
             os.kill(self.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        os.waitpid(self.pid, 0)
+        # The pty goes first: macOS holds a killed shell until its output is read or the pty is gone.
         os.close(self.fd)
+        os.waitpid(self.pid, 0)
 
 
 def open_picker(t, key=CTRL_R, title="HISTORY", foot="ESC CANCEL"):

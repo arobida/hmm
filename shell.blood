@@ -27,6 +27,7 @@ pub fn shell_init(shell: str, binary: str, config: Config, state: str) -> str fa
             .replace("@G@", switch(config.ctrl_g_key)))
     }
     out.push(tab)
+    out.push(match shell { "zsh" => ZSH_WORKSPACE, "bash" => BASH_WORKSPACE, _ => FISH_WORKSPACE })
     // The paths go in last: their text must never be read as a template token.
     out.replace("@STATE@", folder).replace("@BIN@", quoted)
 }
@@ -464,6 +465,68 @@ if not set -q _hmm_installed
         set -l leaving
         string match -qr -- '(^|[;&|\n])\s*exit(\s|;|$)' $_hmm_command; and set leaving exit
         _hmm_record $exit_code "$pipe" $_hmm_started (math $_hmm_started + $CMD_DURATION / 1000) $leaving
+    end
+end
+"##
+
+priv const ZSH_WORKSPACE: str = r##"# hmm: the workspace. A function, so that it can change folder and fill the next prompt.
+hmmws() {
+    local chosen code
+    chosen=$(env HMM_SHELL=zsh HMM_LBUFFER= @BIN@ workspace </dev/tty)
+    code=$?
+    case $code in
+        0) print -rz -- "$chosen" ;;
+        10) print -rz -- "$chosen " ;;
+        12) builtin cd -- "$chosen" ;;
+        *) return $code ;;
+    esac
+}
+"##
+
+priv const BASH_WORKSPACE: str = r##"# hmm: the workspace. A function, so that it can change folder and fill the next prompt.
+# Bash has no call for that, so the terminal is asked for its status and the answer, bound here,
+# puts the text on the line. No text is ever read as input, so nothing can run.
+_hmm_ws_put() {
+    (( BASH_VERSINFO[0] >= 5 )) || local LC_ALL=C
+    [[ -n ${_hmm_ws_text-} ]] || return 0
+    READLINE_LINE=$_hmm_ws_text
+    READLINE_POINT=${#_hmm_ws_text}
+    _hmm_ws_text=
+}
+hmmws() {
+    local chosen code
+    chosen=$(env HMM_SHELL=bash HMM_LBUFFER= @BIN@ workspace </dev/tty)
+    code=$?
+    (( code == 10 )) && chosen+=' '
+    case $code in
+        0|10)
+            if (( BASH_VERSINFO[0] >= 4 )) && [[ $- == *i* ]]; then
+                _hmm_ws_text=$chosen
+                bind -x '"\e[0n": _hmm_ws_put'
+                printf '\e[5n' >/dev/tty
+            else
+                history -s -- "$chosen"
+                printf 'hmm: press Up for: %q\n' "$chosen" >&2
+            fi ;;
+        12) builtin cd -- "$chosen" ;;
+        *) return $code ;;
+    esac
+}
+"##
+
+priv const FISH_WORKSPACE: str = r##"# hmm: the workspace. A function, so that it can change folder and fill the next prompt.
+function hmmws
+    set -l chosen (env HMM_SHELL=fish HMM_LBUFFER= @BIN@ workspace </dev/tty | string collect)
+    set -l code $pipestatus[1]
+    switch $code
+        case 0
+            commandline -r -- "$chosen"
+        case 10
+            commandline -r -- "$chosen "
+        case 12
+            builtin cd -- "$chosen"
+        case '*'
+            return $code
     end
 end
 "##
