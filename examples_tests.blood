@@ -147,7 +147,8 @@ priv fn small_corpus(rows: [str]) -> Corpus {
         examples.push(Example { program: f[0].clone(), description: f[1].clone(), template: f[2].clone(), source: "tldr" })
         shadowed.push(false)
     }
-    Corpus { examples, shadowed, tldr_commit: "t", cheat_commit: "", tldr_count: rows.len(), cheat_count: 0 }
+    let family: Vec<f64> = Vec.filled(rows.len(), 0.0)
+    Corpus { examples, shadowed, family, tldr_commit: "t", cheat_commit: "", tldr_count: rows.len(), cheat_count: 0 }
 }
 
 priv fn order(hits: [Hit]) -> Vec<u64> {
@@ -367,115 +368,39 @@ test "a subcommand page belongs to its program" {
     assert c.candidates(.None, installed).len() == 2
 }
 
-// The words of a template, each with its accepted spellings. A `{{[a|b]}}` placeholder accepts
-// either side, any other placeholder is `@`, quotes are dropped, and `HEAD~` is `HEAD~1`. Two
-// templates are equivalent when the words pair up with a shared spelling. tar takes its first
-// flags with or without the dash.
-priv fn spellings(template: str) -> Vec<Vec<str>> {
-    let rest = template.replace("\"", "").replace("'", "")
-    let choices: Vec<Vec<str>> = []
-    let out = ""
-    while rest.contains("{{") {
-        let start = rest.find("{{") ?? 0
-        let end = rest.find_from("}}", start + 2) ?? rest.len()
-        if end == rest.len() { break }
-        let inner = rest[start + 2..end].clone()
-        let word = "@"
-        if inner.starts_with("[") && inner.ends_with("]") && inner.contains("|") {
-            word = "\x01${choices.len()}"
-            choices.push(inner[1..inner.len() - 1].clone().split("|"))
-        }
-        out = "$out${rest[0..start]}$word"
-        rest = rest[end + 2..rest.len()].clone()
-    }
-    let words: Vec<Vec<str>> = []
-    for w in std.text.split_whitespace("$out$rest") {
-        let all: Vec<str> = [if w == "HEAD~" { "HEAD~1" } else { w.clone() }]
-        for i in 0..choices.len() {
-            if w == "\x01$i" { all = choices[i].clone() }
-        }
-        if words.len() == 1 && words[0][0] == "tar" {
-            for i in 0..all.len() {
-                if all[i].starts_with("-") && !all[i].starts_with("--") { all[i] = all[i][1..all[i].len()].clone() }
-            }
-        }
-        words.push(move all)
-    }
-    words
+test "keys and words of another program are not commands" {
+    let found = not_commands(small_corpus([
+        "vim\tUndo\t<Esc><u>",
+        "dwm\tFocus\t[Mod]+[p]",
+        "test\tTest a file\t[ -f {{file}} ]",
+        "telnet\tConnect\ttelnet {{host}}",
+        "telnet\tLeave\tquit",
+        "git-reset\tUndo\tgit reset HEAD~",
+        "base64\tEncode\t{{command}} | base64",
+        "lvm\tExtract\tmkvextract --tracks {{file}}",
+    ]).examples.view_of())
+    let hidden: Vec<bool> = [true, true, false, false, true, false, false, false]
+    assert found == hidden
 }
 
-priv fn equivalent(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        let shared = false
-        for w in a[i] { shared = shared || b[i].contains(w) }
-        if !shared { return false }
-    }
-    true
+test "a page named for a subcommand belongs to its program" {
+    let c = small_corpus(["docker-rmi\tRemove\tdocker {{[rmi|image rm]}} {{image}}", "ssh-keygen\tMake a key\tssh-keygen"])
+    assert example_owner(c.examples[0]) == "docker"
+    assert example_owner(c.examples[1]) == "ssh-keygen"
+    assert c.texts()[0] == "docker rmi: Remove docker image rm image"
 }
 
-// Top one, top three and reciprocal rank sum over every macOS entry: 0 dense only, 1 fused.
-priv fn evaluate_all(dense_dir: str, sparse_dir: str, data: str, cache: str, own_page: bool) needs { std.sys.Fs, std.sys.Stdio } fails { NoModel, NoExamples, std.sys.IoError } {
-    let c = load_examples(data, cache, "osx")?
-    let dense = load_dense(dense_dir)?
-    let documents = load_sparse(sparse_dir, false)?
-    let queries = load_sparse(sparse_dir, true)?
-    let dense_cache = open_example_cache(c, cache, "d", false)
-    fill_cache(mut dense_cache, c.texts(), dense)
-    let sparse_cache = open_example_cache(c, cache, "s", true)
-    fill_cache(mut sparse_cache, c.texts(), documents)
-    let installed: Set<str> = Set.new()
-    for e in c.examples { let _ = installed.insert(example_owner(e)) }
-    let first: Vec<u64> = [0, 0]
-    let top: Vec<u64> = [0, 0]
-    let mrr: Vec<f64> = [0.0, 0.0]
-    let present: u64 = 0
-    for case in EVAL_CASES {
-        let f = case.split("\t")
-        let program = f[0].clone()
-        let expected = spellings(f[2].clone())
-        for e in c.examples {
-            if equivalent(spellings(e.template), expected) { present += 1; break }
-        }
-        let rows = c.candidates(if own_page { .Some(program) } else { Option<str>.None }, installed)
-        let near = dense_cache.scan_dense(dense_row(dense, f[1].clone()))
-        let q = sparse_row(queries, f[1].clone())
-        let ids: Vec<u32> = []
-        for id in q.indices { ids.push(id.to_u32()) }
-        let far = sparse_cache.scan_sparse(ids, q.values)
-        let want = spellings(f[2].clone())
-        for mode in 0u64..2 {
-            let none: [Hit] = []
-            let hits = rank_examples(c, rows.view_of(), f[1], [], near.view_of(), if mode == 0 { none } else { far.view_of() }, 1000)
-            let place: u64 = 0
-            for i in 0..hits.len() {
-                if equivalent(spellings(c.examples[hits[i].row].template), want) { place = i + 1; break }
-            }
-            if place == 1 { first[mode] += 1 }
-            if place > 0 {
-                if place <= 3 { top[mode] += 1 }
-                mrr[mode] += 1.0 / place.to_f64()
-            }
-        }
-    }
-    std.sys.Stdio.write_out(std.bytes.of_str("tldr: $present/50 expected templates exist in the macOS data\n").view_of())?
-    let names = ["dense", "fused"]
-    let scope = if own_page { "program given" } else { "all entries" }
-    for mode in 0u64..2 {
-        std.sys.Stdio.write_out(std.bytes.of_str("tldr ${c.examples.len()} macOS entries, $scope, ${names[mode]}: top-1 ${first[mode]}/50, top-3 ${top[mode]}/50, MRR ${mrr[mode] / 50.0}\n").view_of())?
-    }
-}
-
-// Skips without both models. Run with --release --show-output to read the scores.
-test "the tldr evaluation over every macOS entry" {
+// Skips without the dense model.
+test "only a history command that answers the question is listed" {
     provide { std.sys.Host } {
         let home = std.sys.Env.var_non_empty("HOME") ?? ""
-        let dense = model_dir("HMM_TEST_DENSE_MODEL", "$home/Dev/Apps/smcli/models/blink-shell")
-        let sparse = model_dir("HMM_TEST_SPARSE_MODEL", sparse_model_dir() ?? "")
-        if std.sys.Fs.exists("$dense/model.safetensors")? && std.sys.Fs.exists("$sparse/model.safetensors")? {
-            let cache = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/hmm-eval-cache"
-            evaluate_all(dense, sparse, "data", cache, false)?
-            evaluate_all(dense, sparse, "data", cache, true)?
+        let dir = model_dir("HMM_TEST_DENSE_MODEL", "$home/Dev/Apps/smcli/models/blink-shell")
+        if std.sys.Fs.exists("$dir/model.safetensors")? {
+            let c = small_corpus(["docker\tList running containers\tdocker ps"])
+            let dense = load_dense(dir)?
+            let places = history_places(c, dense, "list running containers", [Hit { row: 0, score: 1.0 }], ["docker ps", "tar -xf a.tar"])
+            assert places[0].is_some()
+            assert places[1].is_none()
         }
     }
 }

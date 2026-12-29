@@ -1,0 +1,237 @@
+// Which offered entries answer each question of the tldr evaluation (smcli's tldr-eval.tsv), judged
+// by what the command does and fixed before the ranking was tuned. Questions with an even index
+// tuned the ranking; those with an odd index only measure it.
+namespace hmm
+
+// "program\tquestion"
+const GOLD_QUESTIONS: [str; 50] = [
+    r#"bun	how do I install a package globally"#,
+    r#"bun	install all dependencies from package.json"#,
+    r#"bun	add a package as a development dependency"#,
+    r#"bun	remove a dependency from my project"#,
+    r#"bun	run a script defined in package.json"#,
+    r#"bun	run the project test suite"#,
+    r#"bun	create a new application from a template"#,
+    r#"bun	update all dependencies to newer versions"#,
+    r#"bun	execute a binary provided by a package"#,
+    r#"bun	list the packages installed in this project"#,
+    r#"git	show the working tree status"#,
+    r#"git	commit staged changes with a message"#,
+    r#"git	change the most recent commit"#,
+    r#"git	continue rebasing after resolving conflicts"#,
+    r#"git	interactive rebase of recent commits"#,
+    r#"git	temporarily save uncommitted work"#,
+    r#"git	restore the most recently stashed changes"#,
+    r#"git	show a compact commit history"#,
+    r#"git	delete a local branch"#,
+    r#"git	undo the last commit but keep its changes"#,
+    r#"tar	extract an archive in the current directory"#,
+    r#"tar	extract a compressed gzip tarball"#,
+    r#"tar	create a gzip compressed archive"#,
+    r#"tar	list the files inside an archive"#,
+    r#"tar	extract an archive into another directory"#,
+    r#"tar	create an archive from files"#,
+    r#"tar	extract a bzip2 compressed archive"#,
+    r#"tar	add a file to an existing archive"#,
+    r#"tar	extract while excluding a pattern"#,
+    r#"tar	verbosely extract an archive"#,
+    r#"docker	list containers that are running"#,
+    r#"docker	list every container including stopped ones"#,
+    r#"docker	start compose services in the background"#,
+    r#"docker	stop a running container"#,
+    r#"docker	follow logs from a container"#,
+    r#"docker	build an image from a Dockerfile"#,
+    r#"docker	remove an image from the machine"#,
+    r#"docker	run a container interactively"#,
+    r#"docker	delete unused containers networks and images"#,
+    r#"docker	open a shell inside a running container"#,
+    r#"find	find files by exact name"#,
+    r#"find	search for names without matching case"#,
+    r#"find	find only regular files"#,
+    r#"find	list directories below a path"#,
+    r#"find	find files modified in the last day"#,
+    r#"find	delete files matching a name"#,
+    r#"find	run a command for every matching file"#,
+    r#"find	find files larger than 100 megabytes"#,
+    r#"find	locate empty files"#,
+    r#"find	search while skipping a directory"#,
+]
+
+// "question index\ttemplate"
+const GOLD_ANSWERS: [str; 80] = [
+    r#"0	bun {{[a|add]}} {{[-g|--global]}} {{package}}"#,
+    r#"0	bun {{[i|install]}} {{[-g|--global]}} {{package_name}}"#,
+    r#"1	bun {{[i|install]}}"#,
+    r#"2	bun {{[a|add]}} {{[-d|--dev]}} {{package}}"#,
+    r#"3	bun {{[rm|remove]}} {{package_name}}"#,
+    r#"3	bun {{[rm|remove]}} {{package_name1 package_name2 ...}}"#,
+    r#"3	bun {{[rm|remove]}} {{module_name}}"#,
+    // 4: a package.json script, not a file path.
+    r#"4	bun run {{script_name}}"#,
+    r#"4	bun run {{path/to/file|script_name}}"#,
+    r#"5	bun test"#,
+    // 6: create from a template; bun init makes a bare project.
+    r#"6	bun {{[c|create]}} {{template}}"#,
+    r#"6	bun {{[c|create]}} {{template}} {{path/to/destination}}"#,
+    r#"6	bun {{[c|create]}} {{https://github.com/username/repo}} {{path/to/destination}}"#,
+    r#"6	bun {{[c|create]}} {{path/to/template}} {{path/to/destination}}"#,
+    r#"7	bun update"#,
+    r#"7	bun update --latest"#,
+    r#"7	bun update {{[-r|--recursive]}}"#,
+    // 8: bunx runs the binary of a package, as bun x does.
+    r#"8	bunx {{package_name}} "{{command_argument}}""#,
+    r#"8	bunx {{[-p|--package]}} {{package_name}} {{command}}"#,
+    r#"8	bunx {{package_name@version}} "{{command_argument}}""#,
+    r#"9	bun pm {{[ls|list]}}"#,
+    r#"9	bun pm {{[ls|list]}} {{[-a|--all]}}"#,
+    r#"10	git status"#,
+    r#"10	git status {{[-s|--short]}}"#,
+    r#"10	git status {{[-sb|--short --branch]}}"#,
+    r#"10	git status {{[-v|--verbose]}}"#,
+    r#"11	git commit {{[-m|--message]}} "{{message}}""#,
+    r#"11	git commit {{[-m|--message]}} {{message_text}}"#,
+    r#"12	git commit --amend"#,
+    r#"13	git rebase --continue"#,
+    r#"14	git rebase {{[-i|--interactive]}} {{target_base_branch_or_commit_hash}}"#,
+    r#"14	git rebase {{[-i|--interactive]}} HEAD~5"#,
+    r#"15	git stash"#,
+    r#"15	git stash {{[-u|--include-untracked]}}"#,
+    r#"16	git stash pop"#,
+    // 17: --oneline is the compact view; --graph only draws it.
+    r#"17	git log --oneline --graph"#,
+    r#"17	git log --oneline --decorate --all --graph"#,
+    r#"18	git branch {{[-d|--delete]}} {{branch_name}}"#,
+    // 19: a mixed reset and git undo both keep the changes; HEAD~2 drops two commits.
+    r#"19	git reset HEAD~"#,
+    r#"19	git undo"#,
+    r#"20	tar xvf {{path/to/source.tar.ext}}"#,
+    // 21: tar detects the compression when it reads.
+    r#"21	tar xvf {{path/to/source.tar.ext}}"#,
+    // 22: only the z forms compress with gzip.
+    r#"22	tar czf {{path/to/target.tar.gz}} {{path/to/file1 path/to/file2 ...}}"#,
+    r#"22	tar czf {{path/to/target.tar.gz}} {{[-C|--directory]}} {{path/to/directory}} ."#,
+    r#"23	tar tvf {{path/to/source.tar}}"#,
+    r#"24	tar xf {{path/to/source.tar.ext}} {{[-C|--directory]}} {{path/to/directory}}"#,
+    r#"25	tar cf {{path/to/target.tar}} {{path/to/file1 path/to/file2 ...}}"#,
+    r#"25	tar czf {{path/to/target.tar.gz}} {{path/to/file1 path/to/file2 ...}}"#,
+    r#"25	tar caf {{path/to/target.tar.xz}} {{path/to/file1 path/to/file2 ...}}"#,
+    r#"26	tar xvf {{path/to/source.tar.ext}}"#,
+    // 27: no offered entry appends.
+    // 28: no offered entry excludes.
+    r#"29	tar xvf {{path/to/source.tar.ext}}"#,
+    r#"30	docker {{[ps|container ls]}}"#,
+    r#"31	docker {{[ps|container ls]}} {{[-a|--all]}}"#,
+    r#"32	docker compose up {{[-d|--detach]}}"#,
+    r#"33	docker {{[stop|container stop]}} {{container}}"#,
+    r#"33	docker {{[stop|container stop]}} {{container1 container2 ...}}"#,
+    r#"33	docker {{[stop|container stop]}} {{container1_name container2_name ...}}"#,
+    r#"34	docker {{[logs|container logs]}} {{[-f|--follow]}} {{container_name}}"#,
+    r#"35	docker buildx build ."#,
+    r#"35	docker buildx build {{[-t|--tag]}} {{image:tag}} ."#,
+    r#"35	docker buildx build {{[-f|--file]}} {{path/to/Dockerfile}} ."#,
+    r#"35	docker buildx build --load {{[-t|--tag]}} {{image:tag}} ."#,
+    r#"35	docker buildx build --platform {{linux/amd64,linux/arm64}} --push {{[-t|--tag]}} {{registry.example.com/image:tag}} ."#,
+    r#"35	docker buildx build --target {{stage_name}} {{[-t|--tag]}} {{image:tag}} ."#,
+    r#"36	docker {{[rmi|image rm]}} {{image1 image2 ...}}"#,
+    r#"36	docker {{[rmi|image rm]}} {{[-f|--force]}} {{image}}"#,
+    r#"36	docker {{[rmi|image rm]}} --no-prune {{image}}"#,
+    r#"37	docker {{[run|container run]}} --rm {{[-it|--interactive --tty]}} {{image}} {{command}}"#,
+    r#"38	docker system prune"#,
+    r#"38	docker system prune {{[-a|--all]}} --volumes"#,
+    r#"39	docker {{[exec|container exec]}} {{[-it|--interactive --tty]}} {{container_name}} {{/bin/bash}}"#,
+    r#"39	docker {{[exec|container exec]}} {{[-it|--interactive --tty]}} {{container_name}} {{sh}}"#,
+    r#"40	find {{path/to/directory}} -name '{{*.ext}}'"#,
+    // 41: -iname is the case-insensitive test.
+    r#"41	find {{path/to/directory}} -type d -iname '{{*lib*}}'"#,
+    // 42: no offered entry lists only regular files.
+    // 43: lists directories under a path, filtered by name.
+    r#"43	find {{path/to/directory}} -type d -iname '{{*lib*}}'"#,
+    r#"44	find {{path/to/directory}} -daystart -mtime {{-1}} -exec {{tar -cvf archive.tar}} {} \+"#,
+    // 45: -empty -delete removes empty files, not files by name.
+    r#"46	find {{path/to/directory}} -name '{{*.ext}}' -exec {{wc -l}} {} \;"#,
+    r#"46	find {{path/to/directory}} -daystart -mtime {{-1}} -exec {{tar -cvf archive.tar}} {} \+"#,
+    // 47: the only -size test offered.
+    r#"47	find {{path/to/directory}} -maxdepth 1 -size {{+500k}} -size {{-10M}}"#,
+    // 48: the only -empty entry also deletes: not an answer.
+    r#"49	find {{path/to/directory}} -name '{{*.py}}' -not -path '{{*/site-packages/*}}'"#,
+]
+
+priv fn gold_score(c: Corpus, dense: m2v_bd.Encoder, dense_cache: Cache, sparse_cache: Cache, queries: m2v_bd.Encoder, half: u64, given: bool, fused: bool) -> str {
+    let asked: u64 = 0
+    let first: u64 = 0
+    let three: u64 = 0
+    let mrr = 0.0
+    let installed: Set<str> = Set.new()
+    for e in c.examples {
+        installed.insert(e.program.clone())
+        installed.insert(example_owner(e))
+    }
+    for i in 0..GOLD_QUESTIONS.len() {
+        if i % 2 != half { continue }
+        let answers: Set<str> = Set.new()
+        for a in GOLD_ANSWERS {
+            let f = a.split("\t")
+            if f[0] == "$i" { answers.insert(f[1].clone()) }
+        }
+        if answers.len() == 0 { continue }
+        asked += 1
+        let f = GOLD_QUESTIONS[i].split("\t")
+        let rows = c.candidates(if given { .Some(f[0].clone()) } else { Option<str>.None }, installed)
+        let near = dense_cache.scan_dense(dense_row(dense, f[1].clone()))
+        let far: Vec<Hit> = []
+        if fused {
+            let q = sparse_row(queries, f[1].clone())
+            let ids: Vec<u32> = []
+            for id in q.indices { ids.push(id.to_u32()) }
+            far = sparse_cache.scan_sparse(ids, q.values)
+        }
+        let hits = rank_examples(c, rows.view_of(), f[1], [], near.view_of(), far.view_of(), 1000)
+        let seen: Set<str> = Set.new()
+        for h in hits {
+            let template = c.examples[h.row].template.clone()
+            if !seen.insert(template.clone()) { continue }
+            if !answers.contains(template.clone()) { continue }
+            let place = seen.len()
+            if place == 1 { first += 1 }
+            if place <= 3 { three += 1 }
+            mrr += 1.0 / place.to_f64()
+            break
+        }
+    }
+    let part = if half == 0 { "tuning" } else { "test" }
+    let scope = if given { "program given" } else { "all entries" }
+    let ranking = if fused { "fused" } else { "dense" }
+    "$part, $scope, $ranking: top-1 $first/$asked, top-3 $three/$asked, MRR ${mrr / asked.to_f64()}"
+}
+
+priv fn gold_report(dense_dir: str, sparse_dir: str, cache: str) needs { std.sys.Fs, std.sys.Stdio } fails { NoModel, NoExamples, std.sys.IoError } {
+    let c = load_examples("data", cache, "osx")?
+    let dense = load_dense(dense_dir)?
+    let documents = load_sparse(sparse_dir, false)?
+    let queries = load_sparse(sparse_dir, true)?
+    let dense_cache = open_example_cache(c, cache, "gold-dense", false)
+    fill_cache(mut dense_cache, c.texts(), dense)
+    let sparse_cache = open_example_cache(c, "$cache/sparse", "gold-sparse", true)
+    fill_cache(mut sparse_cache, c.texts(), documents)
+    for half in 0u64..2 {
+        for scope in 0u64..2 {
+            for mode in 0u64..2 {
+                let line = gold_score(c, dense, dense_cache, sparse_cache, queries, half, scope == 1, mode == 1)
+                std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of())?
+            }
+        }
+    }
+}
+
+// Skips without both models. Run with --release --show-output to read the scores.
+test "the gold evaluation over every macOS entry" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        let dense = std.sys.Env.var_non_empty("HMM_TEST_DENSE_MODEL") ?? "$home/Dev/Apps/smcli/models/blink-shell"
+        let sparse = std.sys.Env.var_non_empty("HMM_TEST_SPARSE_MODEL") ?? sparse_model_dir() ?? ""
+        if std.sys.Fs.exists("$dense/model.safetensors")? && std.sys.Fs.exists("$sparse/model.safetensors")? {
+            let cache = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/hmm-gold-cache"
+            gold_report(dense, sparse, cache)?
+        }
+    }
+}

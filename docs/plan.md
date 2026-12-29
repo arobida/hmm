@@ -221,6 +221,17 @@ Extends the current `@@` feature.
 - **Weak:** ranking over all 25,285 examples. Of the 50 evaluation questions, 12 have the exact expected template in the top 3 without a program, and 19 with the program given. Only 30 of the 50 templates exist in the data, so 30 is the most that this strict test can give.
 - Task 4.6 (new): show descriptions in the examples list, leave out entries that are not shell commands (such as editor keystrokes), show history rows only when they match well, and improve the ranking. Tune on half of the questions and measure on the other half.
 
+Task 4.6 changed the ranking. The correct entries for each question were written down first (`examples_gold_tests.blood`). Half of the questions tuned the ranking; the other half (23 with an answer) was measured at the end. Dense model, top 1 / top 3 / MRR:
+
+| Scope | Test half, before | Test half, after |
+|---|---|---|
+| All programs | 4 / 10 / .32 | 7 / 13 / .46 |
+| Program given | 14 / 18 / .68 | 18 / 20 / .85 |
+
+- The gains came from embedding the program, description and command together, and from giving subcommand pages their right program.
+- 384 entries that are not shell commands were removed. In a sample of 50, one was removed by mistake.
+- The limit for history rows was chosen after the test half was seen, so it has no independent measurement.
+
 ### Phase 5: picker
 
 | Task | Done when |
