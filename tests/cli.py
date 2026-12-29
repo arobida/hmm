@@ -60,6 +60,12 @@ class Cli(unittest.TestCase):
         self.home = Home()
         self.addCleanup(self.home.temporary.cleanup)
 
+    def test_database_is_private_in_an_open_folder(self):
+        self.home.db.parent.mkdir(parents=True, exist_ok=True)
+        self.home.db.parent.chmod(0o755)
+        self.home.record("echo one")
+        self.assertEqual(self.home.db.stat().st_mode & 0o777, 0o600)
+
     def test_record_then_history(self):
         home = self.home
         self.assertEqual(home.history(), [])

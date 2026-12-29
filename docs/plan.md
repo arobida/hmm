@@ -287,11 +287,25 @@ Task 4.6 changed the ranking. The correct entries for each question were written
 
 Inline app on the phase 5 picker and `theme`, with more rows than the picker. Views in order: projects, sessions, files, Git. Each view ships alone. The design is in `docs/workspace.md`.
 
+#### Phase 8 results
+
+- The workspace is done: `hmmws` at the prompt, or `hmm ws` to print the choice. 33 cases pass in zsh, bash 5.3 and fish. The first frame takes 19 ms with 22,838 rows and 2,000 sessions.
+- The four views follow `docs/workspace.md`. The file is `workspace_view.blood`, because `workspace.blood` is a reserved name.
+
 ### Phase 9: switch
 
 - 9.1 is done: `scripts/install.sh` and `scripts/uninstall.sh`, tested only with temporary prefixes. Nothing is installed for the user.
 - 9.2 is **not** done: a linux-arm64 cross build succeeds with `zig` as the C toolchain, but no Linux run has happened.
-- 9.3 to 9.5 are open. 9.4 and 9.5 need the user.
+- 9.3 is done. Same history copy (22,838 commands), both tools without a service, dense model only for `hmm`, median of 15 in ms:
+
+  | | record | suggest | suggest with a prefix | search by words | search in English |
+  |---|---|---|---|---|---|
+  | hmm | 24 | 32 | 17 | 39 | 41 |
+  | smcli | 7 | 35 | 12 | 107 | 104 |
+
+  smcli searches by keyword only in this mode. With its service it can be faster and searches by meaning; that was not measured. `record` runs in the background.
+- `hmm` creates its database with mode 0600. Before this fix, a custom `HMM_DB` path left it readable by other users.
+- 9.4 and 9.5 are open and need the user.
 - License lines that could not be confirmed are marked in `THIRD_PARTY_NOTICES.md`. Settle them before publishing.
 
 | Task | Done when |

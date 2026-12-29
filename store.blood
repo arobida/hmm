@@ -70,7 +70,26 @@ pub fn open_store(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clo
     fail bsqlite.Error.Busy
 }
 
+/// Creates a missing database file for its owner only: bsqlite would let every user read the history.
+/// Any failure here comes back from the open that follows, with a better error.
+priv fn create_private(path: str) needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            return
+        }
+        let folder = std.path.parent(path) catch { NotFound => "." }
+        if !folder.is_empty() {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        // Mode 0600. CreateNew never touches a file that another process has just made.
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?)?
+    } catch {
+        std.sys.IoError { .. } => {},
+    }
+}
+
 priv fn open_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, StoreError } {
+    create_private(path)
     let db = bsqlite.Database.open_rw_trusted(path)?
     errdefer bsqlite.Database.close(move db)
     db.set_busy_timeout(std.time.seconds(5))
